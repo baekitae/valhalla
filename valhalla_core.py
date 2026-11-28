@@ -4031,7 +4031,8 @@ def feedback_notes(year_rows: pd.DataFrame, cycles: pd.DataFrame, principle: dic
     if not y.empty:
         good = y.sort_values("손익($)").iloc[-1]
         bad = y.sort_values("손익($)").iloc[0]
-        notes.append(f"가장 좋았던 달 {good['기간']} ({good['손익($)']:+,.0f}$), 가장 나빴던 달 {bad['기간']} ({bad['손익($)']:+,.0f}$).")
+        notes.append(f"가장 좋았던 달 {good['기간']} ({'+' if good['손익($)'] >= 0 else '-'}${abs(good['손익($)']):,.0f}), "
+                     f"가장 나빴던 달 {bad['기간']} ({'+' if bad['손익($)'] >= 0 else '-'}${abs(bad['손익($)']):,.0f}).")
         heavy = y.sort_values("순투입($)").iloc[-1]
         if heavy["순투입($)"] > 0:
             notes.append(f"가장 많이 사들인 달은 {heavy['기간']} (순투입 ${heavy['순투입($)']:,.0f}) · 그달 수익률 {heavy['수익률(%)']:+.1f}%.")

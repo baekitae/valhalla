@@ -1534,10 +1534,9 @@ def journal_realized(journal: pd.DataFrame, year: int) -> tuple[pd.DataFrame, fl
     real = core.realized_by_year(journal, year, load_fx_history())
     if real.empty:
         return real, 0.0
-    soxl = real[real["Ticker"] == "SOXL"]
-    tot = soxl["realized_krw"].sum()
+    tot = real["realized_krw"].sum()           # 해외주식 양도세는 종목 전체 합산 (SOXL + FNGU 등)
     if pd.isna(tot):
-        tot = soxl["realized_usd"].sum() * (fetch_usdkrw() or 1350.0)
+        tot = real["realized_usd"].sum() * (fetch_usdkrw() or 1350.0)
     return real, float(tot)
 
 
@@ -1701,14 +1700,14 @@ def page_ledger() -> None:
     with t2:
         year = now_kst().year
         real, kiwoom_krw_j = journal_realized(journal, year)
-        kiwoom_usd = float(real.loc[real["Ticker"] == "SOXL", "realized_usd"].sum()) if not real.empty else 0.0
-        soxl_r = real[real["Ticker"] == "SOXL"] if not real.empty else real
+        kiwoom_usd = float(real["realized_usd"].sum()) if not real.empty else 0.0
+        soxl_r = real
         last_day = str(journal["Date"].max())[:10] if not journal.empty else "—"
-        st.markdown(f"**매매 일지로 계산한 키움 {year}년 SOXL 실현 손익: {kiwoom_krw_j:,.0f}원** (${kiwoom_usd:,.0f}) "
+        st.markdown(f"**매매 일지로 계산한 키움 {year}년 실현 손익 (전 종목): {kiwoom_krw_j:,.0f}원** (\\${kiwoom_usd:,.0f}) "
                     "· 세금 방식대로 매수일 환율로 원가, 매도일 환율로 매도액을 계산했어요.")
         if not soxl_r.empty:
             show = soxl_r.rename(columns={"Account": "계좌", "realized_usd": "실현($)", "realized_krw": "실현(원)", "sells": "매도 횟수",
-                                          "oversold": "일지에 없는 매도(주)", "first": "일지 시작", "last": "일지 끝"}).drop(columns=["Ticker"])
+                                          "oversold": "일지에 없는 매도(주)", "first": "일지 시작", "last": "일지 끝", "Ticker": "종목"})
             st.dataframe(show, hide_index=True, width="stretch",
                          column_config={"실현(원)": st.column_config.NumberColumn(format="%d"),
                                         "실현($)": st.column_config.NumberColumn(format="%.2f")})
