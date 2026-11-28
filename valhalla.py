@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.28-2"
+REQUIRED_CORE_VERSION = "2026.11.29-1"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -1523,6 +1523,24 @@ def page_principles() -> None:
 # ==========================================================================
 # 페이지: 세금 장부 · 무한매수 사이클
 # ==========================================================================
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def load_fx_history() -> pd.Series:
+    df = _download("USDKRW=X", "2y", False)
+    return df["Close"].dropna() if df is not None and not df.empty else pd.Series(dtype=float)
+
+
+def journal_realized(journal: pd.DataFrame, year: int) -> tuple[pd.DataFrame, float]:
+    """매매 일지로 키움 그해 실현 손익(원, 매수일·매도일 환율) 계산. (계좌별 표, 합계 원)."""
+    real = core.realized_by_year(journal, year, load_fx_history())
+    if real.empty:
+        return real, 0.0
+    soxl = real[real["Ticker"] == "SOXL"]
+    tot = soxl["realized_krw"].sum()
+    if pd.isna(tot):
+        tot = soxl["realized_usd"].sum() * (fetch_usdkrw() or 1350.0)
+    return real, float(tot)
+
+
 def page_ledger() -> None:
     page_header("TAX & CYCLES", "세금 · 사이클", "무한매수 계좌별 사이클 관리 · 올해 해외주식 양도세와 12월 손실 실현 계산",
                 [("세금은 참고용 · 최종 확인은 증권사", GOLD)])
@@ -1560,13 +1578,30 @@ def page_ledger() -> None:
                        f"오늘 살 수량은 원칙({plan['buy_target_krw']:,}원, 최대 {plan['buy_max_krw']:,}원) 안에서 계산했어요.")
     with t2:
         year = now_kst().year
-        real = core.realized_by_year(journal, year)
+        real, kiwoom_krw_j = journal_realized(journal, year)
         kiwoom_usd = float(real.loc[real["Ticker"] == "SOXL", "realized_usd"].sum()) if not real.empty else 0.0
-        st.caption(f"매매 일지로 계산한 키움 {year}년 실현 손익: ${kiwoom_usd:,.0f} (≈{kiwoom_usd * fx:,.0f}원, 현재 환율 환산). "
-                   "일지가 8월 이후 비어 있거나 매수가 빠져 있으면 실제와 달라요. 정확한 값은 증권사 '양도소득 예상' 화면 숫자를 아래에 넣으세요.")
+        soxl_r = real[real["Ticker"] == "SOXL"] if not real.empty else real
+        last_day = str(journal["Date"].max())[:10] if not journal.empty else "—"
+        st.markdown(f"**매매 일지로 계산한 키움 {year}년 SOXL 실현 손익: {kiwoom_krw_j:,.0f}원** (${kiwoom_usd:,.0f}) "
+                    "· 세금 방식대로 매수일 환율로 원가, 매도일 환율로 매도액을 계산했어요.")
+        if not soxl_r.empty:
+            show = soxl_r.rename(columns={"Account": "계좌", "realized_usd": "실현($)", "realized_krw": "실현(원)", "sells": "매도 횟수",
+                                          "oversold": "일지에 없는 매도(주)", "first": "일지 시작", "last": "일지 끝"}).drop(columns=["Ticker"])
+            st.dataframe(show, hide_index=True, width="stretch",
+                         column_config={"실현(원)": st.column_config.NumberColumn(format="%d"),
+                                        "실현($)": st.column_config.NumberColumn(format="%.2f")})
+        warn = []
+        if last_day < f"{year}-11-01":
+            warn.append(f"일지가 {last_day}에서 끝나요. 그 뒤에 판 게 있으면 빠져 있어요 (마지막 매도 이후 매수만 했다면 괜찮아요).")
+        if not soxl_r.empty and float(soxl_r["oversold"].sum()) > 0:
+            warn.append(f"일지에 없는 주식을 판 기록이 {soxl_r['oversold'].sum():,.0f}주 있어요. 일지 시작일 이전(작년)에 산 주식을 올해 판 경우라 "
+                        "그만큼 원가가 빠져 실현 이익이 실제와 달라요. 작년 매매 내역도 올리면 정확해져요.")
+        for w in warn:
+            st.warning(w, icon=":material/warning:")
+        st.caption("저장한 값이 없으면 이 계산값을 기본으로 써요. 증권사 '양도소득 예상' 숫자가 있으면 그게 가장 정확해요.")
         c = st.columns(3)
         k_in = c[0].number_input("키움 올해 실현 이익 (원)", -1_000_000_000, 1_000_000_000,
-                                 int(plan.get("realized_kiwoom_krw", round(kiwoom_usd * fx))), 100_000, key="tx_k")
+                                 int(plan.get("realized_kiwoom_krw", round(kiwoom_krw_j))), 100_000, key="tx_k")
         t_in = c[1].number_input("토스 올해 실현 이익 (원)", -1_000_000_000, 1_000_000_000,
                                  int(plan.get("realized_toss_krw", 0) or 0), 100_000, key="tx_t")
         if c[2].button("저장", key="tx_save") and backend() == "supabase":
@@ -1709,7 +1744,12 @@ def render_diversify(edited: pd.DataFrame, prices: dict, fx: float, settings: di
 
     st.markdown("**③ 올해 남은 공제로 세금 0원 덜어내기 (12월)**")
     plan = {**core.DEFAULT_PRINCIPLES, **load_settings(core.SETTINGS_KEY_PLAN, backend())}
-    realized = float(plan.get("realized_kiwoom_krw", 0) or 0) + float(plan.get("realized_toss_krw", 0) or 0)
+    if "realized_kiwoom_krw" in plan:
+        k_real = float(plan.get("realized_kiwoom_krw") or 0)
+    else:
+        journal, _ = load_table("trade_journal")
+        k_real = journal_realized(journal, now_kst().year)[1] if not journal.empty else 0.0
+    realized = k_real + float(plan.get("realized_toss_krw", 0) or 0)
     loss = float((plan.get(core.SCENARIO_KEY) or {}).get("loss_krw", 0) or 0)
     auto_room = max(core.TAX["deduction_krw"] - max(realized - loss, 0.0), 0.0)
     c = st.columns(2)

@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.28-2"
+CORE_VERSION = "2026.11.29-1"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -3291,33 +3291,54 @@ def stress_test(exp: pd.DataFrame, shocks=(-0.10, -0.20, -0.30), cash: float = 0
     return pd.DataFrame(rows)
 
 
-def realized_by_year(journal: pd.DataFrame, year: int) -> pd.DataFrame:
-    """계좌별 그해 실현 손익(USD, 이동평균 원가법). 일지에 빠진 매수가 있으면 과소·과대 계산될 수 있음."""
-    rows = []
+def realized_by_year(journal: pd.DataFrame, year: int, fx: pd.Series | None = None) -> pd.DataFrame:
+    """계좌별 그해 실현 손익 (이동평균 원가법).
+    realized_usd = 달러 기준. realized_krw = 세금 계산 방식(매수일 환율로 원화 원가, 매도일 환율로 원화 매도액).
+    fx = 날짜별 원/달러 환율(없으면 원화 칸은 비움). oversold = 일지에 없는 매수분을 판 수량(시작일 이전 매수 누락 신호)."""
+    cols = ["Account", "Ticker", "realized_usd", "realized_krw", "sells", "oversold", "first", "last"]
     if journal is None or journal.empty:
-        return pd.DataFrame(columns=["Account", "Ticker", "realized_usd", "sells"])
+        return pd.DataFrame(columns=cols)
+    fxs = fx.dropna().sort_index() if fx is not None and len(fx) else None
+
+    def rate(d):
+        if fxs is None:
+            return np.nan
+        i = fxs.index.searchsorted(pd.Timestamp(d), side="right") - 1
+        return float(fxs.iloc[max(i, 0)])
+    rows = []
     for (acc, tk), g in journal.groupby(["Account", "Ticker"]):
-        qty = cost = 0.0
-        real, n = 0.0, 0
+        qty = cost = cost_k = 0.0
+        real = real_k = over = 0.0
+        n = 0
         for r in sort_trades(g).itertuples(index=False):
             q, pr = float(r.Qty), float(r.Price)
             if not (q > 0 and pr > 0):
                 continue
+            k = rate(r.Date)
             if r.Action == "Buy":
                 qty += q
                 cost += q * pr
-            elif r.Action == "Sell" and qty > 1e-12:
+                cost_k += q * pr * k
+            elif r.Action == "Sell":
+                if q > qty + 1e-9 and str(r.Date)[:4] == str(year):
+                    over += q - qty
+                if qty <= 1e-12:
+                    continue
                 sq = min(q, qty)
-                avg = cost / qty
+                avg, avg_k = cost / qty, cost_k / qty
                 if str(r.Date)[:4] == str(year):
                     real += (pr - avg) * sq
+                    real_k += pr * sq * k - avg_k * sq
                     n += 1
                 cost -= avg * sq
+                cost_k -= avg_k * sq
                 qty -= sq
                 if qty <= 1e-9:
-                    qty = cost = 0.0
-        rows.append({"Account": acc, "Ticker": tk, "realized_usd": round(real, 2), "sells": n})
-    return pd.DataFrame(rows)
+                    qty = cost = cost_k = 0.0
+        rows.append({"Account": acc, "Ticker": tk, "realized_usd": round(real, 2),
+                     "realized_krw": round(real_k) if fxs is not None else np.nan, "sells": n, "oversold": round(over, 4),
+                     "first": str(g["Date"].min())[:10], "last": str(g["Date"].max())[:10]})
+    return pd.DataFrame(rows, columns=cols)
 
 
 def harvest_plan(realized_krw: float, accounts: pd.DataFrame, price: float, fx: float) -> dict:

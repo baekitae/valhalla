@@ -573,3 +573,16 @@ def test_diversification():
     trim = core.tax_free_trim(hv, 2_500_000, 1400, ["NVDA"]).iloc[0]
     assert abs(trim["실현 이익(원)"] - 2_500_000) < 2 or trim["팔 금액(원)"] == round(1500 * 1400)
     assert core.div_sector("CURE")[0] == "헬스케어" and core.div_sector("UCYB")[0] == "사이버보안"
+
+
+def test_realized_krw():
+    import pandas as pd
+    import valhalla_core as core
+    j = pd.DataFrame({"Date": ["2026-01-05", "2026-01-06", "2026-02-02", "2026-03-02"], "Time": ["", "", "", ""],
+                      "Account": ["a"] * 4, "Ticker": ["SOXL"] * 4, "Action": ["Buy", "Buy", "Sell", "Sell"],
+                      "Qty": [10, 10, 10, 15], "Price": [10, 20, 30, 30], "Format": [""] * 4})
+    fx = pd.Series([1400.0, 1300.0], index=pd.to_datetime(["2026-01-01", "2026-02-01"]))
+    r = core.realized_by_year(j, 2026, fx).iloc[0]
+    assert r["realized_usd"] == 150 + 150                 # 평단 15, 10주 + 10주(보유 한도)
+    assert r["realized_krw"] == round(30 * 20 * 1300 - 15 * 20 * 1400)   # 매도일 환율 매도액 − 매수일 환율 원가
+    assert r["oversold"] == 5 and r["sells"] == 2
