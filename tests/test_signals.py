@@ -586,3 +586,25 @@ def test_realized_krw():
     assert r["realized_usd"] == 150 + 150                 # 평단 15, 10주 + 10주(보유 한도)
     assert r["realized_krw"] == round(30 * 20 * 1300 - 15 * 20 * 1400)   # 매도일 환율 매도액 − 매수일 환율 원가
     assert r["oversold"] == 5 and r["sells"] == 2
+
+
+def test_performance_book():
+    import pandas as pd
+    import valhalla_core as core
+    j = pd.DataFrame({"Date": ["2026-01-05", "2026-01-20", "2026-02-10", "2026-03-02"], "Time": [""] * 4,
+                      "Account": ["a"] * 4, "Ticker": ["SOXL"] * 4, "Action": ["Buy", "Buy", "Sell", "Buy"],
+                      "Qty": [10, 10, 20, 5], "Price": [10, 20, 18, 16], "Format": [""] * 4})
+    idx = pd.bdate_range("2026-01-02", "2026-03-31")
+    close = pd.Series(15.0, index=idx)
+    close[idx >= "2026-01-20"] = 20.0
+    close[idx >= "2026-02-10"] = 18.0
+    close[idx >= "2026-03-02"] = 16.0
+    book = core.daily_book(j, {"SOXL": close})
+    m = core.period_table(book, "ME")
+    assert list(m["기간"]) == ["2026-01", "2026-02", "2026-03"]
+    assert abs(m["손익($)"].sum() - (20 * 18 - 300 + 0)) < 1e-6        # 실현 60 + 3월 미실현 0
+    assert abs(m.loc[1, "실현($)"] - 60) < 1e-6
+    sells, cy = core.trade_events(j)
+    assert len(sells) == 1 and len(cy) == 2 and cy.iloc[0]["끝"] == "2026-02-10" and cy.iloc[1]["끝"] == "진행 중"
+    notes = core.feedback_notes(m, cy, {"days": 3, "share_ok": 66.7, "over_hard": pd.DataFrame([1])}, 2026)
+    assert any("원칙" in n for n in notes) and any("사이클" in n for n in notes)

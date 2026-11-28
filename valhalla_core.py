@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.29-1"
+CORE_VERSION = "2026.11.29-2"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -3884,3 +3884,165 @@ def tax_free_trim(hv: pd.DataFrame, room_krw: float, fx: float, focus: list[str]
         rows.append({"종목": r["ticker"], "이익 비율(%)": round(ratio * 100, 1), "팔 금액(원)": round(sell_krw),
                      "팔 주식 수": round(sell_krw / fx / r["price"], 4), "실현 이익(원)": round(sell_krw * ratio)})
     return pd.DataFrame(rows)
+
+
+# ==========================================================================
+# 24. 연도별·월별 성적표 · 사이클 기록 · 피드백 · 목표
+#   매매 일지(계좌·종목별 이동평균 원가) + 일별 종가로 매일 평가 → 월말 기준 집계.
+#   월 수익률 = 그달 손익 ÷ (월초 평가액 + 그달 순투입의 절반)  (수정 디츠 방식)
+# ==========================================================================
+GOALS_KEY = "goals"
+
+
+def trade_events(journal: pd.DataFrame, fx: pd.Series | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """매매 일지 → (매도 실현 기록, 사이클 기록). 사이클 = 계좌·종목 보유가 0에서 시작해 다시 0이 될 때까지."""
+    fxs = fx.dropna().sort_index() if fx is not None and len(fx) else None
+
+    def rate(d):
+        if fxs is None:
+            return np.nan
+        i = fxs.index.searchsorted(pd.Timestamp(d), side="right") - 1
+        return float(fxs.iloc[max(i, 0)])
+    sells, cycles = [], []
+    if journal is None or journal.empty:
+        return pd.DataFrame(), pd.DataFrame()
+    for (acc, tk), g in journal.groupby(["Account", "Ticker"]):
+        qty = cost = cost_k = 0.0
+        cyc = None
+        for r in sort_trades(g).itertuples(index=False):
+            q, pr = float(r.Qty), float(r.Price)
+            if not (q > 0 and pr > 0):
+                continue
+            k = rate(r.Date)
+            if r.Action == "Buy":
+                if qty <= 1e-9:
+                    cyc = {"계좌": acc, "종목": tk, "시작": str(r.Date)[:10], "매수 횟수": 0, "투입($)": 0.0, "실현($)": 0.0}
+                qty += q
+                cost += q * pr
+                cost_k += q * pr * k
+                if cyc is not None:
+                    cyc["매수 횟수"] += 1
+                    cyc["투입($)"] += q * pr
+            elif r.Action == "Sell" and qty > 1e-12:
+                sq = min(q, qty)
+                avg, avg_k = cost / qty, cost_k / qty
+                real = (pr - avg) * sq
+                sells.append({"date": pd.Timestamp(r.Date), "account": acc, "ticker": tk, "qty": sq, "usd": real,
+                              "krw": pr * sq * k - avg_k * sq})
+                cost -= avg * sq
+                cost_k -= avg_k * sq
+                qty -= sq
+                if cyc is not None:
+                    cyc["실현($)"] += real
+                if qty <= 1e-9:
+                    qty = cost = cost_k = 0.0
+                    if cyc is not None:
+                        cyc["끝"] = str(r.Date)[:10]
+                        cycles.append(cyc)
+                    cyc = None
+        if cyc is not None:
+            cyc["끝"] = "진행 중"
+            cycles.append(cyc)
+    cy = pd.DataFrame(cycles)
+    if not cy.empty:
+        end = pd.to_datetime(cy["끝"].where(cy["끝"] != "진행 중"), errors="coerce")
+        cy["기간(일)"] = (end.fillna(pd.Timestamp.today().normalize()) - pd.to_datetime(cy["시작"])).dt.days
+        cy["수익률(%)"] = (cy["실현($)"] / cy["투입($)"] * 100).round(1)
+        cy[["투입($)", "실현($)"]] = cy[["투입($)", "실현($)"]].round(2)
+    return pd.DataFrame(sells), cy
+
+
+def daily_book(journal: pd.DataFrame, closes: dict[str, pd.Series]) -> pd.DataFrame:
+    """일별 보유 평가: [value(평가액$), cost(원가$), flow(그날 순투입$ = 매수 − 매도), realized($)]."""
+    if journal is None or journal.empty:
+        return pd.DataFrame()
+    j = journal.copy()
+    j["Date"] = pd.to_datetime(j["Date"])
+    start = j["Date"].min()
+    frames = []
+    for (acc, tk), g in j.groupby(["Account", "Ticker"]):
+        c = closes.get(str(tk).upper())
+        if c is None or c.empty:
+            continue
+        c = c[c.index >= start - pd.Timedelta(days=3)]
+        idx = c.index.union(pd.DatetimeIndex(g["Date"].unique())).sort_values()
+        idx = idx[idx >= start]
+        qty = cost = 0.0
+        rec = {d: {"qty": 0.0, "cost": 0.0, "flow": 0.0, "realized": 0.0} for d in idx}
+        by_day = {d: grp for d, grp in sort_trades(g).groupby("Date")}
+        for d in idx:
+            for r in (by_day[d].itertuples(index=False) if d in by_day else []):
+                q, pr = float(r.Qty), float(r.Price)
+                if not (q > 0 and pr > 0):
+                    continue
+                if r.Action == "Buy":
+                    qty += q
+                    cost += q * pr
+                    rec[d]["flow"] += q * pr
+                elif r.Action == "Sell" and qty > 1e-12:
+                    sq = min(q, qty)
+                    avg = cost / qty
+                    rec[d]["realized"] += (pr - avg) * sq
+                    rec[d]["flow"] -= pr * sq
+                    cost -= avg * sq
+                    qty -= sq
+                    if qty <= 1e-9:
+                        qty = cost = 0.0
+            rec[d]["qty"], rec[d]["cost"] = qty, cost
+        df = pd.DataFrame.from_dict(rec, orient="index")
+        px = c.reindex(df.index).ffill()
+        df["value"] = df["qty"] * px
+        frames.append(df[["value", "cost", "flow", "realized"]])
+    if not frames:
+        return pd.DataFrame()
+    return pd.concat(frames).groupby(level=0).sum().sort_index()
+
+
+def period_table(book: pd.DataFrame, freq: str = "ME", bench: dict[str, pd.Series] | None = None) -> pd.DataFrame:
+    """일별 장부 → 기간별(월 ME / 연 YE) 성적. 손익 = 평가액 변화 − 순투입 (실현·미실현 모두 포함)."""
+    if book is None or book.empty:
+        return pd.DataFrame()
+    v = book["value"]
+    agg = pd.DataFrame({"value_end": v.resample(freq).last(), "flow": book["flow"].resample(freq).sum(),
+                        "realized": book["realized"].resample(freq).sum(), "cost_end": book["cost"].resample(freq).last()})
+    agg["value_start"] = agg["value_end"].shift(1).fillna(0.0)
+    agg["pnl"] = agg["value_end"] - agg["value_start"] - agg["flow"]
+    base = agg["value_start"] + 0.5 * agg["flow"].clip(lower=0)
+    agg["ret"] = np.where(base > 0, agg["pnl"] / base * 100, np.nan)
+    # 기간 안 최대 평가손실률(평가액 ÷ 원가 − 1)의 최저
+    uw = (book["value"] / book["cost"].where(book["cost"] > 0) - 1) * 100
+    agg["worst_uw"] = uw.resample(freq).min()
+    out = pd.DataFrame({"기간": agg.index.strftime("%Y-%m" if freq == "ME" else "%Y"),
+                        "손익($)": agg["pnl"].round(2), "수익률(%)": agg["ret"].round(1),
+                        "실현($)": agg["realized"].round(2), "순투입($)": agg["flow"].round(2),
+                        "기말 평가($)": agg["value_end"].round(2), "최악 평가손실(%)": agg["worst_uw"].round(1)})
+    for name, s in (bench or {}).items():
+        r = s.resample(freq).last().pct_change() * 100
+        out[f"{name}(%)"] = r.reindex(agg.index).round(1).values
+    return out.reset_index(drop=True)
+
+
+def feedback_notes(year_rows: pd.DataFrame, cycles: pd.DataFrame, principle: dict, year: int) -> list[str]:
+    """숫자로 만든 피드백 문장."""
+    notes = []
+    y = year_rows[year_rows["기간"].str.startswith(str(year))] if not year_rows.empty else year_rows
+    if not y.empty:
+        good = y.sort_values("손익($)").iloc[-1]
+        bad = y.sort_values("손익($)").iloc[0]
+        notes.append(f"가장 좋았던 달 {good['기간']} ({good['손익($)']:+,.0f}$), 가장 나빴던 달 {bad['기간']} ({bad['손익($)']:+,.0f}$).")
+        heavy = y.sort_values("순투입($)").iloc[-1]
+        if heavy["순투입($)"] > 0:
+            notes.append(f"가장 많이 사들인 달은 {heavy['기간']} (순투입 ${heavy['순투입($)']:,.0f}) · 그달 수익률 {heavy['수익률(%)']:+.1f}%.")
+    if principle.get("days"):
+        notes.append(f"하루 매수 원칙 준수율 {principle['share_ok']:.0f}% (매수일 {principle['days']}일 중 최대 금액 초과 "
+                     f"{len(principle['over_hard'])}일).")
+    if cycles is not None and not cycles.empty:
+        c = cycles[cycles["시작"].str.startswith(str(year))]
+        done = c[c["끝"] != "진행 중"]
+        if len(c):
+            notes.append(f"{year}년 시작한 사이클 {len(c)}개 중 완주 {len(done)}개"
+                         + (f", 완주 사이클 평균 {done['기간(일)'].mean():.0f}일 · 평균 수익률 {done['수익률(%)'].mean():+.1f}%." if len(done) else "."))
+            stuck = c[c["끝"] == "진행 중"]
+            if len(stuck):
+                notes.append(f"진행 중(미완주) 사이클 {len(stuck)}개, 평균 매수 {stuck['매수 횟수'].mean():.0f}회 — 분할 계획보다 많이 샀는지 확인하세요.")
+    return notes

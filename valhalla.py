@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.29-1"
+REQUIRED_CORE_VERSION = "2026.11.29-2"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -1541,6 +1541,122 @@ def journal_realized(journal: pd.DataFrame, year: int) -> tuple[pd.DataFrame, fl
     return real, float(tot)
 
 
+@st.cache_data(ttl=3 * 3600, show_spinner=False)
+def load_closes(tickers: tuple[str, ...]) -> dict[str, pd.Series]:
+    out = {}
+    for t in tickers:
+        df = _download(t, "10y", False)
+        if df is not None and not df.empty:
+            out[t] = df["Close"].dropna()
+    return out
+
+
+def render_performance(plan: dict, journal: pd.DataFrame) -> None:
+    """연도별·월별 성적표 + 피드백 + 연도 목표 (키움 매매 일지 기준)."""
+    if journal is None or journal.empty:
+        st.info("매매 일지가 없어요. '매매 일지' 페이지에서 키움 체결 내역을 올려 주세요.")
+        return
+    j = journal.copy()
+    j["Ticker"] = j["Ticker"].astype(str).str.upper()
+    tick = tuple(sorted(set(j["Ticker"]) | {"SOXX", "QQQ"}))
+    closes = load_closes(tick)
+    book = core.daily_book(j, closes)
+    if book.empty:
+        st.info("시세를 불러오지 못했어요. 잠시 뒤 새로고침하세요.")
+        return
+    fx_hist = load_fx_history()
+    fx_now = fetch_usdkrw() or 1350.0
+    bench = {k: closes[k] for k in ("SOXX", "QQQ") if k in closes}
+    months = core.period_table(book, "ME", bench)
+    years_tbl = core.period_table(book, "YE", bench)
+    sells, cycles = core.trade_events(j, fx_hist)
+    years = sorted({int(x[:4]) for x in months["기간"]}, reverse=True)
+    year = st.selectbox("연도", years, key="pf_year")
+    ym = months[months["기간"].str.startswith(str(year))]
+    yr = years_tbl[years_tbl["기간"] == str(year)]
+    chain = float(np.prod(1 + ym["수익률(%)"].fillna(0) / 100) - 1) * 100 if len(ym) else np.nan
+    real_krw = float(sells.loc[sells["date"].dt.year == year, "krw"].sum()) if not sells.empty else 0.0
+    jy = j[j["Date"].astype(str).str.startswith(str(year))]
+    prin = core.check_buy_principle(core.daily_buy_amounts(jy, fx_now), float(plan["buy_target_krw"]), float(plan["buy_max_krw"]))
+    cy = cycles[cycles["시작"].str.startswith(str(year))] if not cycles.empty else cycles
+    done = cy[cy["끝"] != "진행 중"] if not cy.empty else cy
+
+    pnl = float(yr["손익($)"].iloc[0]) if len(yr) else np.nan
+    m = st.columns(4)
+    m[0].metric(f"{year}년 손익 (실현+평가)", fmt_usd(pnl) if pd.notna(pnl) else "—", fmt_krw(pnl * fx_now) if pd.notna(pnl) else None,
+                delta_color="off", delta_arrow="off", border=True)
+    m[1].metric("연 수익률 (월 수익률 연결)", f"{chain:+.1f}%" if pd.notna(chain) else "—",
+                (f"SOXX {yr['SOXX(%)'].iloc[0]:+.1f}% · QQQ {yr['QQQ(%)'].iloc[0]:+.1f}%" if len(yr) and "SOXX(%)" in yr and pd.notna(yr["SOXX(%)"].iloc[0]) else None),
+                delta_color="off", delta_arrow="off", border=True)
+    m[2].metric("실현 이익 (세금 기준)", f"{real_krw:,.0f}원", border=True)
+    m[3].metric("최악 평가손실", f"{ym['최악 평가손실(%)'].min():.1f}%" if len(ym) else "—", border=True)
+    m = st.columns(4)
+    m[0].metric("하루 매수 원칙 준수율", f"{prin['share_ok']:.0f}%" if prin["days"] else "—",
+                f"매수일 {prin['days']}일" if prin["days"] else None, delta_color="off", delta_arrow="off", border=True)
+    m[1].metric("시작한 사이클", f"{len(cy)}개", border=True)
+    m[2].metric("완주한 사이클", f"{len(done)}개", f"평균 {done['기간(일)'].mean():.0f}일" if len(done) else None,
+                delta_color="off", delta_arrow="off", border=True)
+    m[3].metric("완주 평균 수익률", f"{done['수익률(%)'].mean():+.1f}%" if len(done) else "—", border=True)
+
+    st.markdown("**피드백**")
+    for n in core.feedback_notes(months, cycles, prin, year):
+        st.markdown(f"- {n}")
+
+    st.markdown("**월별 성적**")
+    if len(ym):
+        chart = ym.set_index("기간")[["손익($)"]]
+        st.bar_chart(chart, height=220)
+        st.dataframe(ym, hide_index=True, width="stretch",
+                     column_config={c: st.column_config.NumberColumn(format="%+.1f%%") for c in ym.columns if c.endswith("(%)")})
+    st.markdown("**연도별 성적**")
+    st.dataframe(years_tbl, hide_index=True, width="stretch",
+                 column_config={c: st.column_config.NumberColumn(format="%+.1f%%") for c in years_tbl.columns if c.endswith("(%)")})
+    with st.expander(f"{year}년 사이클 기록 ({len(cy)}개)", expanded=False):
+        if len(cy):
+            st.dataframe(cy, hide_index=True, width="stretch")
+
+    st.markdown("**연도 목표**")
+    goals = (plan.get(core.GOALS_KEY) or {})
+    gy = goals.get(str(year)) or {}
+    if gy:
+        rows = []
+        if gy.get("ret_pct") is not None:
+            rows.append({"목표": "수익률", "목표값": f"{gy['ret_pct']:+.0f}%", "지금": f"{chain:+.1f}%" if pd.notna(chain) else "—",
+                         "상태": "✅" if pd.notna(chain) and chain >= gy["ret_pct"] else "⏳"})
+        if gy.get("amount_krw"):
+            cur = pnl * fx_now if pd.notna(pnl) else np.nan
+            rows.append({"목표": "수익 금액", "목표값": f"{gy['amount_krw']:,.0f}원", "지금": f"{cur:,.0f}원" if pd.notna(cur) else "—",
+                         "상태": "✅" if pd.notna(cur) and cur >= gy["amount_krw"] else "⏳"})
+        if gy.get("compliance"):
+            rows.append({"목표": "원칙 준수율", "목표값": f"{gy['compliance']:.0f}% 이상",
+                         "지금": f"{prin['share_ok']:.0f}%" if prin["days"] else "—",
+                         "상태": "✅" if prin["days"] and prin["share_ok"] >= gy["compliance"] else "⚠️"})
+        if gy.get("mdd"):
+            w = ym["최악 평가손실(%)"].min() if len(ym) else np.nan
+            rows.append({"목표": "최악 평가손실 한도", "목표값": f"{-abs(gy['mdd']):.0f}% 이내", "지금": f"{w:.1f}%" if pd.notna(w) else "—",
+                         "상태": "✅" if pd.notna(w) and w >= -abs(gy["mdd"]) else "⚠️"})
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    else:
+        st.caption(f"{year}년 목표가 아직 없어요. 아래에서 정하면 매달 진행률을 보여 줘요.")
+    with st.expander("목표 정하기 · 고치기", expanded=False):
+        gyear = st.number_input("목표 연도", 2024, 2035, max(years[0], now_kst().year), 1, key="gl_year")
+        cur = goals.get(str(gyear)) or {}
+        f = st.columns(4)
+        g_ret = f[0].number_input("수익률 목표(%)", -100.0, 1000.0, float(cur.get("ret_pct", 20.0)), 5.0, key="gl_ret")
+        g_amt = f[1].number_input("수익 금액 목표(원)", 0, 10_000_000_000, int(cur.get("amount_krw", 0)), 1_000_000, key="gl_amt")
+        g_cmp = f[2].number_input("원칙 준수율 목표(%)", 0, 100, int(cur.get("compliance", 90)), 5, key="gl_cmp")
+        g_mdd = f[3].number_input("최악 평가손실 한도(%)", 0, 100, int(cur.get("mdd", 40)), 5, key="gl_mdd")
+        st.caption("결과 목표(수익률·금액)는 시장에 좌우돼요. 과정 목표(원칙 준수율·손실 한도)는 내가 통제할 수 있어서 함께 두는 게 좋아요.")
+        if st.button("목표 저장", type="primary", key="gl_save") and backend() == "supabase":
+            save_settings(core.SETTINGS_KEY_PLAN, {**plan, core.GOALS_KEY: {**goals, str(int(gyear)): {
+                "ret_pct": g_ret, "amount_krw": g_amt, "compliance": g_cmp, "mdd": g_mdd}}})
+            flash(f"{int(gyear)}년 목표를 저장했어요.")
+            st.rerun()
+    st.caption("키움 매매 일지 기준(토스는 아직 일지에 없음). 손익 = 평가액 변화 − 순투입이라 팔지 않은 손실도 포함돼요. "
+               "월 수익률은 월초 평가액 + 그달 순투입의 절반을 분모로 계산하고, 연 수익률은 월 수익률을 이어 붙였어요. "
+               "일지 시작 전에 산 주식은 원가를 몰라서 빠져요 — 작년 내역을 올리면 정확해져요. 환율은 실현 이익(세금 기준)에만 날짜별로 써요.")
+
+
 def page_ledger() -> None:
     page_header("TAX & CYCLES", "세금 · 사이클", "무한매수 계좌별 사이클 관리 · 올해 해외주식 양도세와 12월 손실 실현 계산",
                 [("세금은 참고용 · 최종 확인은 증권사", GOLD)])
@@ -1548,7 +1664,13 @@ def page_ledger() -> None:
     fx = fetch_usdkrw() or 1350.0
     journal, _ = load_table("trade_journal")
     price = (load_snapshot(("SOXL",)).get("SOXL") or (np.nan,))[0]
-    t1, t2 = st.tabs(["무한매수 사이클", "세금 장부 · 12월 손실 실현"])
+    t1, t2, t3 = st.tabs(["무한매수 사이클", "세금 장부 · 12월 손실 실현", "연도별 성적 · 목표"])
+    with t3:
+        try:
+            render_performance(plan, journal)
+        except Exception as exc:
+            LOGGER.exception("성적표 실패")
+            st.warning(f"성적표를 그리지 못했어요: {exc}")
     with t1:
         st.caption("계좌마다 기법·보유 수량·평단·회차·예산을 적어 두면 목표가와 남은 회차를 계산해요. 처음에는 매매 일지로 채웠어요 "
                    "(일지가 멈춘 뒤 거래는 직접 고쳐 주세요). 기법: ①=40분할 +10% 전량 익절, ②=V2 별지점, ④=V2+쿼터 손절+200일선.")
