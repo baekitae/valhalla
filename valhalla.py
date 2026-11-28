@@ -1574,7 +1574,7 @@ def render_performance(plan: dict, journal: pd.DataFrame) -> None:
     year = st.selectbox("연도", years, key="pf_year")
     ym = months[months["기간"].str.startswith(str(year))]
     yr = years_tbl[years_tbl["기간"] == str(year)]
-    chain = float(np.prod(1 + ym["수익률(%)"].fillna(0) / 100) - 1) * 100 if len(ym) else np.nan
+    chain = float(yr["수익률(%)"].iloc[0]) if len(yr) and pd.notna(yr["수익률(%)"].iloc[0]) else np.nan
     real_krw = float(sells.loc[sells["date"].dt.year == year, "krw"].sum()) if not sells.empty else 0.0
     jy = j[j["Date"].astype(str).str.startswith(str(year))]
     prin = core.check_buy_principle(core.daily_buy_amounts(jy, fx_now), float(plan["buy_target_krw"]), float(plan["buy_max_krw"]))
@@ -1585,7 +1585,7 @@ def render_performance(plan: dict, journal: pd.DataFrame) -> None:
     m = st.columns(4)
     m[0].metric(f"{year}년 손익 (실현+평가)", fmt_usd(pnl) if pd.notna(pnl) else "—", fmt_krw(pnl * fx_now) if pd.notna(pnl) else None,
                 delta_color="off", delta_arrow="off", border=True)
-    m[1].metric("연 수익률 (월 수익률 연결)", f"{chain:+.1f}%" if pd.notna(chain) else "—",
+    m[1].metric("연 수익률 (평균 투입 원가 대비)", f"{chain:+.1f}%" if pd.notna(chain) else "—",
                 (f"SOXX {yr['SOXX(%)'].iloc[0]:+.1f}% · QQQ {yr['QQQ(%)'].iloc[0]:+.1f}%" if len(yr) and "SOXX(%)" in yr and pd.notna(yr["SOXX(%)"].iloc[0]) else None),
                 delta_color="off", delta_arrow="off", border=True)
     m[2].metric("실현 이익 (세금 기준)", f"{real_krw:,.0f}원", border=True)
@@ -1600,7 +1600,7 @@ def render_performance(plan: dict, journal: pd.DataFrame) -> None:
 
     st.markdown("**피드백**")
     for n in core.feedback_notes(months, cycles, prin, year):
-        st.markdown(f"- {n}")
+        st.markdown("- " + n.replace("$", "\\$"))
 
     st.markdown("**월별 성적**")
     if len(ym):
@@ -1653,7 +1653,7 @@ def render_performance(plan: dict, journal: pd.DataFrame) -> None:
             flash(f"{int(gyear)}년 목표를 저장했어요.")
             st.rerun()
     st.caption("키움 매매 일지 기준(토스는 아직 일지에 없음). 손익 = 평가액 변화 − 순투입이라 팔지 않은 손실도 포함돼요. "
-               "월 수익률은 월초 평가액 + 그달 순투입의 절반을 분모로 계산하고, 연 수익률은 월 수익률을 이어 붙였어요. "
+               "수익률은 그 기간 손익 ÷ 평균 투입 원가(돈이 실제로 들어가 있던 규모)예요. "
                "일지 시작 전에 산 주식은 원가를 몰라서 빠져요 — 작년 내역을 올리면 정확해져요. 환율은 실현 이익(세금 기준)에만 날짜별로 써요.")
 
 

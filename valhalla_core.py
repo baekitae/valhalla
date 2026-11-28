@@ -3889,7 +3889,7 @@ def tax_free_trim(hv: pd.DataFrame, room_krw: float, fx: float, focus: list[str]
 # ==========================================================================
 # 24. 연도별·월별 성적표 · 사이클 기록 · 피드백 · 목표
 #   매매 일지(계좌·종목별 이동평균 원가) + 일별 종가로 매일 평가 → 월말 기준 집계.
-#   월 수익률 = 그달 손익 ÷ (월초 평가액 + 그달 순투입의 절반)  (수정 디츠 방식)
+#   수익률 = 그 기간 손익 ÷ 그 기간 평균 투입 원가 (원금이 크게 변하는 무한매수에 맞춤)
 # ==========================================================================
 GOALS_KEY = "goals"
 
@@ -3990,7 +3990,7 @@ def daily_book(journal: pd.DataFrame, closes: dict[str, pd.Series]) -> pd.DataFr
                         qty = cost = 0.0
             rec[d]["qty"], rec[d]["cost"] = qty, cost
         df = pd.DataFrame.from_dict(rec, orient="index")
-        px = c.reindex(df.index).ffill()
+        px = c.reindex(df.index.union(c.index)).sort_index().ffill().bfill().reindex(df.index)
         df["value"] = df["qty"] * px
         frames.append(df[["value", "cost", "flow", "realized"]])
     if not frames:
@@ -4007,15 +4007,17 @@ def period_table(book: pd.DataFrame, freq: str = "ME", bench: dict[str, pd.Serie
                         "realized": book["realized"].resample(freq).sum(), "cost_end": book["cost"].resample(freq).last()})
     agg["value_start"] = agg["value_end"].shift(1).fillna(0.0)
     agg["pnl"] = agg["value_end"] - agg["value_start"] - agg["flow"]
-    base = agg["value_start"] + 0.5 * agg["flow"].clip(lower=0)
-    agg["ret"] = np.where(base > 0, agg["pnl"] / base * 100, np.nan)
-    # 기간 안 최대 평가손실률(평가액 ÷ 원가 − 1)의 최저
+    # 수익률 = 손익 ÷ 그 기간 평균 투입 원가(돈이 실제로 들어가 있던 규모). 원금이 크게 바뀌는 무한매수에 맞는 방식
+    capital = book["cost"].where(book["cost"] > 0).resample(freq).mean()
+    agg["ret"] = np.where(capital > 0, agg["pnl"] / capital * 100, np.nan)
     uw = (book["value"] / book["cost"].where(book["cost"] > 0) - 1) * 100
     agg["worst_uw"] = uw.resample(freq).min()
+    agg["capital"] = capital
     out = pd.DataFrame({"기간": agg.index.strftime("%Y-%m" if freq == "ME" else "%Y"),
                         "손익($)": agg["pnl"].round(2), "수익률(%)": agg["ret"].round(1),
                         "실현($)": agg["realized"].round(2), "순투입($)": agg["flow"].round(2),
-                        "기말 평가($)": agg["value_end"].round(2), "최악 평가손실(%)": agg["worst_uw"].round(1)})
+                        "평균 투입 원가($)": agg["capital"].round(2), "기말 평가($)": agg["value_end"].round(2),
+                        "최악 평가손실(%)": agg["worst_uw"].round(1)})
     for name, s in (bench or {}).items():
         r = s.resample(freq).last().pct_change() * 100
         out[f"{name}(%)"] = r.reindex(agg.index).round(1).values
