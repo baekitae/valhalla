@@ -638,3 +638,13 @@ def test_rebuy_method_by_scenario():
     assert core.rebuy_method({**base, "code": "C", "price": 58}, 6_600_000, 1334)["mode"].startswith("절반")
     assert core.rebuy_method({**base, "code": "B", "price": 24}, 6_600_000, 1334)["mode"] == "무한매수"
     assert core.rebuy_method({**base, "code": "B", "gate": {"state": "wait"}}, 6_600_000, 1334)["wait"]
+
+
+def test_harvest_window_task_phases():
+    t = lambda d: core.harvest_window_task(pd.Timestamp(d))
+    assert t("2026-11-10") is None
+    assert "대기" in t("2026-11-29")[1]
+    assert "1차 기간" in t("2026-12-14")[1]
+    assert "데드라인 D-3" in t("2026-12-25")[1]
+    assert t("2026-12-29") is None
+    assert core.harvest_window_task(pd.Timestamp("2026-12-14"), done=True) is None

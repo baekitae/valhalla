@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.29-5"
+CORE_VERSION = "2026.11.29-6"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -4346,3 +4346,31 @@ def rebuy_method(snap: dict, cash_krw: float, fx: float, unit_krw: float = 250_0
                   + (f" 모자란 {short:,.0f}원은 예수금·강의비로 채워요." if short > 0 else ""))
     wait = gate in ("wait", "settle")
     return {"mode": mode, "why": why, "detail": detail, "wait": wait}
+
+
+# 12월 손실 실현 일정: 1차 기간(발표 소화 뒤) · 데드라인(연내 결제 마감 하루 전 여유)
+HARVEST_WINDOW_KEY = "harvest_window"
+HARVEST_WINDOW_DEFAULT = {"start": "12-11", "end": "12-17", "deadline": "12-28"}
+
+
+def harvest_window_task(now: pd.Timestamp, window: dict | None = None, done: bool = False) -> tuple[str, str] | None:
+    """오늘 할 일 한 줄. 11/20부터 데드라인까지만, 실행(다시 사기 기록) 뒤엔 없음."""
+    if done:
+        return None
+    w = {**HARVEST_WINDOW_DEFAULT, **(window or {})}
+    y = pd.Timestamp(now).year
+    day = lambda md: pd.Timestamp(f"{y}-{md}") if len(str(md)) <= 5 else pd.Timestamp(md)
+    start, end, dl = day(w["start"]), day(w["end"]), day(w["deadline"])
+    today = pd.Timestamp(now).normalize()
+    if today < pd.Timestamp(f"{y}-11-20") or today > dl:
+        return None
+    span = f"1차 {start:%m/%d}~{end:%m/%d} · 데드라인 {dl:%m/%d}"
+    if today < start:
+        return ("warn", f"12월 손실 실현 대기 (1차 기간까지 D-{(start - today).days}) · {span}. 큰 발표가 지난 뒤 팔아요 — "
+                        "브리핑 시나리오에서 팔 계좌·수량과 다시 사기 방식을 확인하세요.")
+    if today <= end:
+        return ("warn", f"🟢 12월 손실 실현 1차 기간이에요 (마감 {end:%m/%d}, D-{(end - today).days}) · {span}. "
+                        "브리핑 시나리오의 계좌별 매도 표대로 팔고, 다시 사기 판정을 따르세요.")
+    left = (dl - today).days
+    return ("warn", f"🔴 12월 손실 실현 데드라인 D-{left} ({dl:%m/%d}) · 1차 기간이 지났어요. 정규장 지정가로, 늦어도 {dl:%m/%d}까지 실행하세요 "
+                    "(키움 '연내 최종 매매일' 공지 확인).")

@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.29-5"
+REQUIRED_CORE_VERSION = "2026.11.29-6"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -1344,12 +1344,11 @@ def page_briefing() -> None:
     soxl = snap.get("SOXL")
     tasks: list[tuple[str, str]] = []
 
-    # 12월 손실 실현
-    dec1 = pd.Timestamp(f"{now.year}-12-01")
-    if pd.Timestamp(f"{now.year}-11-20") <= now <= pd.Timestamp(f"{now.year}-12-22"):
-        d = (dec1.normalize() - now.normalize()).days
-        tasks.append(("warn", f"12월 손실 실현 {'D-' + str(d) if d > 0 else '진행 기간'} · 세금·사이클 페이지에서 팔 주식 수를 확인하세요 "
-                              "(팔고 같은 날 다시 사기, 연내 결제 마감 전에)."))
+    # 12월 손실 실현 (1차 기간 · 데드라인)
+    ht = core.harvest_window_task(now, plan.get(core.HARVEST_WINDOW_KEY),
+                                  bool(core.scenario_settings(plan).get("rebought")))
+    if ht:
+        tasks.append(ht)
     # 반등 판별 감시선
     reb = (ins.get("rebound") or {}).get("latest") or {}
     if reb and reb.get("outcome") is None:
