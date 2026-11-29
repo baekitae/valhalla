@@ -5014,3 +5014,114 @@ def sim_combo(lev_price: pd.Series, base_price: pd.Series, mode: str = "fixed", 
     return {"final": float(ratio[-1]), "min": float(ratio.min()), "ruin": bool(ratio.min() <= 0.2),
             "mdd": float((eq / np.maximum.accumulate(eq) - 1).min()), "worst_loss_units": float(np.min(eq - dep)),
             "deposited": float(dep[-1])}
+
+
+# ==========================================================================
+# 35. G안: 추세가 확인될 때만 계좌 키우기 (A·D와 같은 단위로 비교 · 계좌 1개 = 1,000만 = 1)
+# ==========================================================================
+TREND_KEY = "stress_trend"
+
+
+def trend_signal(underlying: pd.Series, fast: int = 50, slow: int = 200) -> pd.Series:
+    """추세 켜짐: 종가 > 200일선 그리고 50일선 > 200일선. 꺼짐: 종가 < 200일선. 하루 늦게 적용(미리 보기 없음)."""
+    c = underlying.dropna()
+    ma_f, ma_s = c.rolling(fast).mean(), c.rolling(slow).mean()
+    on = pd.Series(np.nan, index=c.index)
+    on[(c > ma_s) & (ma_f > ma_s)] = 1.0
+    on[c < ma_s] = 0.0
+    return on.ffill().fillna(0.0).astype(bool).shift(1).fillna(False).astype(bool)
+
+
+class _PlanAcct:
+    __slots__ = ("cash", "qty", "cost", "buys", "unit", "base", "safe")
+
+    def __init__(self, cash: float, splits: int):
+        self.cash, self.qty, self.cost, self.buys, self.unit, self.base, self.safe = cash, 0.0, 0.0, 0, cash / splits, cash, 0.0
+
+    def step(self, px: float, splits: int, target: float, fee: float, fixed: bool) -> None:
+        if self.qty > 0 and px >= self.cost / self.qty * (1 + target):
+            self.cash += self.qty * px * (1 - fee)
+            self.qty = self.cost = 0.0
+            self.buys = 0
+            if fixed and self.cash > self.base:
+                self.safe += self.cash - self.base
+                self.cash = self.base
+            self.unit = self.cash / splits
+        elif self.buys < splits and self.cash > 1e-12:
+            spend = min(self.unit, self.cash)
+            self.qty += spend * (1 - fee) / px
+            self.cost += spend
+            self.cash -= spend
+            self.buys += 1
+
+    def value(self, px: float) -> float:
+        return self.cash + self.qty * px + self.safe
+
+    def close(self, px: float, fee: float) -> float:
+        v = self.cash + self.qty * px * (1 - fee) + self.safe
+        self.cash = self.qty = self.cost = self.safe = 0.0
+        return v
+
+
+def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = None, splits: int = 60,
+             target: float = 0.10, fee: float = 0.0025, extra_max: int = 2, months: int = 24) -> dict:
+    """plan: 'A' = 40분할 1계좌 + 익절 2번마다 새 돈 1로 계좌 추가(최대 8)
+             'D' = 60분할 SOXL 1계좌(고정) + QQQ 1 적립
+             'G' = D + 추세 켜짐이면 SOXL 계좌를 새로 최대 extra_max개 더(1씩), 꺼지면 그 계좌를 정리해 대기금으로.
+    단위: 계좌 1개 = 1. 돌려주는 것: 넣은 돈 대비 배수·순이익(단위)·최악 순손실·최대 계좌 수."""
+    idx = lev.dropna().index.intersection(base.dropna().index)
+    if len(idx) < 30:
+        return {}
+    lp, bp = lev.reindex(idx).values, base.reindex(idx)
+    onv = on.reindex(idx).fillna(False).values if on is not None else np.zeros(len(idx), bool)
+    sp = 40 if plan == "A" else splits
+    accts = [_PlanAcct(1.0, sp)]
+    deposited, pool, wins, peak_n, new_in, hold_q = 1.0, 0.0, 0, 1, 0, 0.0
+    q_eq = np.zeros(len(idx))
+    if plan in ("D", "G", "H"):
+        q_eq = _dca_equity(bp, months, fee)
+        deposited += 1.0
+    extra: list = []
+    eq, dep = np.empty(len(idx)), np.empty(len(idx))
+    for i, px in enumerate(lp):
+        q0 = accts[0].qty
+        accts[0].step(px, sp, target, fee, fixed=(plan != "A"))
+        if plan == "A" and q0 > 0 and accts[0].qty == 0:
+            wins += 1
+        for a in extra:
+            a.step(px, sp, target, fee, fixed=True)
+        if plan == "A":
+            if q0 > 0 and accts[0].qty == 0 and wins % 2 == 0 and len(extra) < 7:
+                extra.append(_PlanAcct(1.0, sp))
+                deposited += 1.0
+        elif plan == "H":                             # 추세 켜지면 대기금(최대 2)을 SOXL에 한 번에 → 꺼지면 전부 팔기
+            if onv[i] and hold_q == 0:
+                if pool <= 1e-9 and new_in == 0:
+                    new_in, deposited, pool = extra_max, deposited + extra_max, float(extra_max)
+                hold_q = pool * (1 - fee) / px
+                pool = 0.0
+            elif not onv[i] and hold_q > 0:
+                pool += hold_q * px * (1 - fee)
+                hold_q = 0.0
+        elif plan == "G":
+            if onv[i] and len(extra) < extra_max:
+                if pool > 1e-9:                       # 정리했던 돈으로 다시 (모자라도 더 넣지 않음)
+                    amt = min(pool, 1.0)
+                    pool -= amt
+                    extra.append(_PlanAcct(amt, sp))
+                elif new_in < extra_max:              # 새 돈은 처음 한 번씩만 (최대 extra_max)
+                    new_in += 1
+                    deposited += 1.0
+                    extra.append(_PlanAcct(1.0, sp))
+            elif not onv[i] and extra:
+                for a in extra:
+                    pool += a.close(px, fee)
+                extra = []
+        peak_n = max(peak_n, 1 + len(extra) + (extra_max if hold_q > 0 else 0))
+        eq[i] = sum(a.value(px) for a in accts + extra) + pool + q_eq[i] + hold_q * px
+        dep[i] = deposited
+    net = eq - dep
+    ratio = eq / dep
+    return {"final": float(ratio[-1]), "net": float(net[-1]), "worst_net": float(net.min()), "min": float(ratio.min()),
+            "ruin": bool(ratio.min() <= 0.2), "deposited": float(deposited), "max_accounts": int(peak_n),
+            "mdd": float((eq / np.maximum.accumulate(eq) - 1).min())}

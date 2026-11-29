@@ -293,6 +293,63 @@ def main() -> int:
     sb.table(core.PORTFOLIO_SETTINGS).upsert({"key": "stress_income", "value": r4({"run_at": result["run_at"], "income": income})},
                                               on_conflict="key").execute()
     print("월 수익 구조 저장 완료")
+
+    # === G안: 추세 확인될 때만 키우기 vs A·D ===
+    on_all = core.trend_signal(sox)
+    plans_ = {"A. 2026 방식 (40분할 · 익절 2번마다 계좌 추가)": "A", "D. 60분할 SOXL 1계좌 고정 + QQQ 적립": "D",
+              "G. D + 추세 켜지면 SOXL 무한매수 계좌 최대 2개 추가 · 꺼지면 정리": "G",
+              "H. D + 추세 켜지면 대기금 2를 SOXL 한 번에 · 꺼지면 전부 팔기": "H"}
+    periods = {"실제 2025-03~지금": ("2025-03-04", None), "2026 상승 (1월~6월 고점)": ("2026-01-02", "2026-06-24"),
+               "2026 하락 (6월 고점~지금)": ("2026-06-24", None)}
+    jr = pd.concat([sox.pct_change(), qqq.pct_change()], axis=1, keys=["s", "q"]).dropna()
+    jr = jr[jr.index >= "2000-01-01"].values
+    rng2 = np.random.default_rng(23)
+    tpaths = []
+    for _ in range(300):
+        st_ = rng2.integers(0, len(jr) - 20, int(np.ceil(704 / 20)))
+        tpaths.append(np.concatenate([jr[x:x + 20] for x in st_])[:704])
+    tidx = pd.bdate_range("2001-01-01", periods=704)
+    trend = {}
+    for name, code in plans_.items():
+        rows = []
+        for st0 in range(0, len(synth2k) - 504, 21):
+            seg = synth2k.iloc[st0:st0 + 504]
+            r = core.sim_plan(seg, qqq.reindex(seg.index).ffill(), code, on_all)
+            if r:
+                rows.append(r)
+        df = pd.DataFrame(rows)
+        cr = {}
+        for cname in crisis_keys:
+            a = synth[synth.index >= CRISES[cname]].iloc[:504]
+            r = core.sim_plan(a, qqq.reindex(a.index).ffill(), code, on_all)
+            cr[cname] = {k: r.get(k) for k in ("final", "net", "worst_net", "ruin", "deposited")}
+        real = {}
+        for pname, (p0, p1) in periods.items():
+            rs = soxl[(soxl.index >= p0) & ((soxl.index <= p1) if p1 else True)]
+            r = core.sim_plan(rs, qqq.reindex(rs.index).ffill(), code, on_all)
+            real[pname] = {k: r.get(k) for k in ("final", "net", "worst_net", "deposited", "max_accounts")}
+        bt = []
+        for seg in tpaths:
+            u = pd.Series(np.cumprod(1 + seg[:, 0]), index=tidx)
+            lr = np.clip(3 * seg[:, 0] - 0.0095 / 252 - 2 * rmean / 252, -0.99, None)
+            a = pd.Series(np.cumprod(1 + lr), index=tidx)
+            b = pd.Series(np.cumprod(1 + seg[:, 1]), index=tidx)
+            on_p = core.trend_signal(u)
+            bt.append(core.sim_plan(a.iloc[200:], b.iloc[200:], code, on_p))
+        bt = pd.DataFrame(bt)
+        trend[name] = {"n": int(len(df)), "loss_share": float((df["final"] < 1).mean()), "median_final": float(df["final"].median()),
+                       "p5_final": float(df["final"].quantile(0.05)), "ruin_share": float(df["ruin"].mean()),
+                       "median_net": float(df["net"].median()), "p95_net": float(df["net"].quantile(0.95)),
+                       "median_worst_net": float(df["worst_net"].median()), "worst_net": float(df["worst_net"].min()),
+                       "median_deposited": float(df["deposited"].median()),
+                       "boot_ruin": float(bt["ruin"].mean()), "boot_loss": float((bt["final"] < 1).mean()),
+                       "boot_median_net": float(bt["net"].median()), "boot_worst_net_p5": float(bt["worst_net"].quantile(0.05)),
+                       "crises": cr, "real": real, "trend_on_share": float(on_all[on_all.index >= "2000-01-01"].mean())}
+        print(name, {k: trend[name][k] for k in ("loss_share", "median_final", "ruin_share", "median_net", "p95_net",
+                                                 "median_worst_net", "boot_ruin")}, trend[name]["real"])
+    sb.table(core.PORTFOLIO_SETTINGS).upsert({"key": core.TREND_KEY, "value": r4({"run_at": result["run_at"], "plans": trend})},
+                                              on_conflict="key").execute()
+    print("G안 저장 완료")
     return 0
 
 

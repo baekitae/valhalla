@@ -718,3 +718,13 @@ def test_sim_sizing_modes_and_mix():
     long = pd.Series(np.linspace(100, 130, 40), index=pd.bdate_range("2026-01-01", periods=40))
     m = core.sim_mix(long, long, 0.5, months=1, splits=4, fee=0.0)
     assert m["final"] > 1
+
+
+def test_sim_plan_trend_variants():
+    idx = pd.bdate_range("2018-01-01", periods=400)
+    up = pd.Series(np.linspace(100, 200, 400), index=idx)
+    on = core.trend_signal(up)
+    s = core.synth_leveraged(up)
+    g = core.sim_plan(s, up, "G", on)
+    d = core.sim_plan(s, up, "D", on)
+    assert g["max_accounts"] >= 2 and d["max_accounts"] == 1 and g["net"] > d["net"]
