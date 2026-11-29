@@ -4144,7 +4144,18 @@ def render_stress_plans(sp: dict) -> None:
     pct = lambda x: "—" if x is None else f"{x * 100:+.0f}%"
     share = lambda x: "—" if x is None else f"{x * 100:.0f}%"
     won = lambda u: "—" if u is None else f"{u * 1000:,.0f}만"
-    tabs = st.tabs(["④ 최종 비교 · 2026 방식 vs 2027 조합", "① 계좌 늘리기 vs 고정", "② 분할 수", "③ 1배 상품 섞기"])
+    tabs = st.tabs(["④ 최종 비교 · 2026 방식 vs 2027 조합", "① 계좌 늘리기 vs 고정", "② 분할 수", "③ 1배 상품 섞기",
+                    "⑤ 매달 수익 구조 (QQQ 무한매수)"])
+    with tabs[4]:
+        inc = (load_settings("stress_income", backend()) or {}).get("income") or {}
+        if inc:
+            rows = [{"방식": k, "손실로 끝난 비율": share(x.get("loss_share")), "2년 중간 결과": pct(x.get("median_final", 1) - 1),
+                     "나쁜 5%": pct(x.get("p5_final", 1) - 1), "전멸": share(x.get("ruin_share")), "최대 낙폭(최악)": pct(x.get("worst_mdd")),
+                     "1,000만당 월평균 실현": f"{(x.get('realized_per_month') or 0) * 1000:,.0f}만",
+                     "1년 익절 횟수": f"{x.get('cycles_per_year') or 0:.1f}", "익절 난 달 비율": share(x.get("months_with_profit"))}
+                    for k, x in inc.items()]
+            st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+            st.caption("월평균 실현 = 2년 동안 익절로 확정한 이익 ÷ 24 (중간값). 실제로는 몇 달에 한 번 몰아서 나와요('익절 난 달 비율').")
     with tabs[0]:
         cb = (load_settings(core.COMBO_KEY, backend()) or {}).get("combos") or {}
         if not cb:
