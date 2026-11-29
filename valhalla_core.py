@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.30-7"
+CORE_VERSION = "2026.11.30-8"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -5125,3 +5125,70 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
     return {"final": float(ratio[-1]), "net": float(net[-1]), "worst_net": float(net.min()), "min": float(ratio.min()),
             "ruin": bool(ratio.min() <= 0.2), "deposited": float(deposited), "max_accounts": int(peak_n),
             "mdd": float((eq / np.maximum.accumulate(eq) - 1).min())}
+
+
+# ==========================================================================
+# 36. H안 운영: 추세 신호(반도체 지수 200일선) · 대기금 SOXL 한 번에 · 4,000만 목표
+# ==========================================================================
+H_KEY = "plan_h"
+H_DEFAULT = {"soxl_target_krw": 10_000_000, "qqq_target_krw": 10_000_000, "reserve_target_krw": 20_000_000,
+             "reserve_cash_krw": 0, "hold_shares": 0, "qqq_krw": 0, "soxl_acct_krw": 0, "hold_entry": None}
+
+
+def trend_state(sox_close: pd.Series, fast: int = 50, slow: int = 200) -> dict:
+    """마지막 종가 기준 추세 상태 (G·H안 시뮬레이션과 같은 규칙 · 행동은 다음 거래일).
+    켜짐: 종가 > 200일선 그리고 50일선 > 200일선 / 꺼짐: 종가 < 200일선 / 그 사이: 직전 상태 유지."""
+    c = sox_close.dropna()
+    if len(c) < slow + 5:
+        return {}
+    ma_f, ma_s = c.rolling(fast).mean(), c.rolling(slow).mean()
+    raw = pd.Series(np.nan, index=c.index)
+    raw[(c > ma_s) & (ma_f > ma_s)] = 1.0
+    raw[c < ma_s] = 0.0
+    st = raw.ffill().fillna(0.0).astype(bool)
+    on = bool(st.iloc[-1])
+    changed = len(st) > 1 and bool(st.iloc[-1] != st.iloc[-2])
+    flips = st[st != st.shift(1)].index
+    since = flips[-1] if len(flips) else c.index[0]
+    last, m_s, m_f = float(c.iloc[-1]), float(ma_s.iloc[-1]), float(ma_f.iloc[-1])
+    if on:
+        need = f"반도체 지수가 200일선 {m_s:,.0f} 아래로 마감하면 꺼져요 ({(m_s / last - 1) * 100:+.1f}%)."
+    else:
+        cond = [f"종가 > 200일선 {m_s:,.0f} ({(m_s / last - 1) * 100:+.1f}%)"]
+        if m_f <= m_s:
+            cond.append(f"50일선({m_f:,.0f}) > 200일선 (지금 {(m_f / m_s - 1) * 100:+.1f}%)")
+        need = "켜지려면 " + " 그리고 ".join(cond) + "."
+    return {"on": on, "changed": changed, "since": str(pd.Timestamp(since).date()), "date": str(c.index[-1].date()),
+            "close": last, "ma200": m_s, "ma50": m_f, "gap200": (last / m_s - 1) * 100, "need": need,
+            "on_share_1y": float(st.iloc[-252:].mean())}
+
+
+def h_action(state: dict, h: dict, price: float, fx: float, fee: float = 0.0025) -> dict:
+    """H안 오늘 할 일: 켜짐 + 대기금 현금 → 한 번에 매수 / 꺼짐 + 보유 → 전부 매도 / 그 밖엔 기다리기."""
+    if not state:
+        return {"level": "info", "text": "추세 데이터를 불러오지 못했어요."}
+    cash, hold = float(h.get("reserve_cash_krw") or 0), float(h.get("hold_shares") or 0)
+    if state["on"] and cash > 0 and hold == 0 and price > 0:
+        q = int(cash * (1 - fee) // (price * fx))
+        return {"level": "stop", "text": f"🟢 추세 켜짐 ({state['since']}부터) → 대기금 {cash:,.0f}원으로 SOXL **{q}주** 한 번에 매수 "
+                                         f"(≈${price:.2f}, 1주 {price * fx:,.0f}원). 그 뒤엔 꺼질 때까지 아무것도 안 해요.", "buy": q}
+    if not state["on"] and hold > 0:
+        return {"level": "stop", "text": f"🔴 추세 꺼짐 ({state['since']}부터) → 대기금으로 산 SOXL **{hold:.0f}주 전부 매도** "
+                                         f"(≈{hold * price * fx:,.0f}원) 후 예금·파킹통장으로.", "sell": hold}
+    if state["on"] and hold > 0:
+        return {"level": "info", "text": f"🟢 추세 켜짐 · 대기금 SOXL {hold:.0f}주 보유 중 (≈{hold * price * fx:,.0f}원). {state['need']}"}
+    return {"level": "info", "text": f"⚪ 추세 꺼짐 ({state['since']}부터) · 대기금은 예금에서 기다려요. {state['need']}"}
+
+
+def h_progress(h: dict, price: float, fx: float, soxl_acct_krw: float | None = None) -> pd.DataFrame:
+    """4,000만 목표 진행률 (SOXL 무한매수 1,000 · QQQ 1,000 · 대기금 2,000)."""
+    w = {**H_DEFAULT, **(h or {})}
+    soxl_v = float(soxl_acct_krw if soxl_acct_krw is not None else w["soxl_acct_krw"] or 0)
+    res_v = float(w["reserve_cash_krw"] or 0) + float(w["hold_shares"] or 0) * price * fx
+    rows = [("SOXL 무한매수 계좌", soxl_v, w["soxl_target_krw"]), ("QQQ", float(w["qqq_krw"] or 0), w["qqq_target_krw"]),
+            ("대기금 (현금 + 추세 보유 SOXL)", res_v, w["reserve_target_krw"])]
+    df = pd.DataFrame([{"칸": n, "지금(원)": round(v), "목표(원)": t, "진행률(%)": min(999.0, v / t * 100) if t else np.nan}
+                       for n, v, t in rows])
+    tot, tgt = df["지금(원)"].sum(), df["목표(원)"].sum()
+    return pd.concat([df, pd.DataFrame([{"칸": "합계", "지금(원)": tot, "목표(원)": tgt, "진행률(%)": tot / tgt * 100}])],
+                     ignore_index=True)

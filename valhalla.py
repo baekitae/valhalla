@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.30-7"
+REQUIRED_CORE_VERSION = "2026.11.30-8"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -1322,6 +1322,11 @@ def render_scenario(plan: dict, ins: dict, now: pd.Timestamp, fx: float) -> None
         st.dataframe(ck, hide_index=True, width="stretch")
 
     try:
+        render_h_plan(plan, load_table("trade_journal")[0], snap["price"], fx)
+    except Exception as exc:
+        LOGGER.exception("H안 실패")
+        st.warning(f"H안 신호를 그리지 못했어요: {exc}")
+    try:
         render_price_checks(plan, soxl, now)
     except Exception as exc:
         LOGGER.exception("가격 신호등 실패")
@@ -1453,6 +1458,64 @@ def render_scenario(plan: dict, ins: dict, now: pd.Timestamp, fx: float) -> None
 # ==========================================================================
 # 페이지: 발할라 브리핑 (오늘 할 일 · 지금 상태 · 일정 · 데이터가 알려준 교훈)
 # ==========================================================================
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_trend_state() -> dict:
+    df = load_long("^SOX", "2y", False)
+    return core.trend_state(df["Close"]) if df is not None and not df.empty else {}
+
+
+def h_soxl_account_value(plan: dict, journal: pd.DataFrame, price: float, fx: float) -> float | None:
+    """2027 구조가 켜져 있으면 '새 사이클' 계좌의 보유 + 예수금(원)."""
+    roles, active = core.account_roles(plan)
+    if not active or journal is None or journal.empty:
+        return None
+    accs = [a for a, r in roles.items() if r == "새 사이클"]
+    pos = core.positions_by_account(journal)
+    pos = pos[(pos["Account"].astype(str).isin(accs)) & (pos["Ticker"] == "SOXL")]
+    stock = float(pos["Qty"].sum()) * price * fx
+    bal = (load_settings(core.CASHFLOW_KEY, backend()).get("balances") or {})
+    cash = sum(float((bal.get(a) or {}).get("krw", 0)) + float((bal.get(a) or {}).get("usd", 0)) * fx for a in accs)
+    return stock + cash
+
+
+def render_h_plan(plan: dict, journal: pd.DataFrame, price: float, fx: float) -> None:
+    """H안: 추세 신호 · 오늘 할 일 · 4,000만 목표 진행률."""
+    section("H안 · 추세 신호 (반도체 지수 200일선)", "SOXL 무한매수 1,000만 + QQQ 1,000만은 늘 굴리고, 대기금 2,000만은 추세가 켜질 때만 SOXL을 한 번에 사서 꺼지면 전부 팔아요.")
+    h = {**core.H_DEFAULT, **(plan.get(core.H_KEY) or {})}
+    stt = load_trend_state()
+    act = core.h_action(stt, h, price, fx)
+    if stt:
+        m = st.columns(4)
+        m[0].metric("추세", "🟢 켜짐" if stt["on"] else "⚪ 꺼짐", f"{stt['since']}부터", delta_color="off", delta_arrow="off", border=True)
+        m[1].metric("반도체 지수 vs 200일선", f"{stt['gap200']:+.1f}%", f"지수 {stt['close']:,.0f} · 200일선 {stt['ma200']:,.0f}",
+                    delta_color="off", delta_arrow="off", border=True)
+        m[2].metric("50일선 vs 200일선", f"{(stt['ma50'] / stt['ma200'] - 1) * 100:+.1f}%", f"50일선 {stt['ma50']:,.0f}",
+                    delta_color="off", delta_arrow="off", border=True)
+        m[3].metric("최근 1년 켜진 날", f"{stt['on_share_1y'] * 100:.0f}%", f"기준일 {stt['date']}", delta_color="off", delta_arrow="off", border=True)
+    (st.warning if act["level"] == "stop" else st.info)(act["text"], icon=":material/trending_up:")
+    auto_soxl = h_soxl_account_value(plan, journal, price, fx)
+    prog = core.h_progress(h, price, fx, auto_soxl)
+    st.dataframe(prog, hide_index=True, width="stretch",
+                 column_config={"지금(원)": st.column_config.NumberColumn(format="localized"),
+                                "목표(원)": st.column_config.NumberColumn(format="localized"),
+                                "진행률(%)": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%.0f%%")})
+    with st.expander("H안 금액 고치기 (대기금 · 추세 보유 주식 · QQQ)", expanded=False):
+        c = st.columns(4)
+        res = c[0].number_input("대기금 현금(원)", 0, 1_000_000_000, int(h["reserve_cash_krw"] or 0), 100_000, key="h_res")
+        hold = c[1].number_input("추세 보유 SOXL(주)", 0, 100_000, int(h["hold_shares"] or 0), 1, key="h_hold")
+        qqq = c[2].number_input("QQQ 평가(원)", 0, 1_000_000_000, int(h["qqq_krw"] or 0), 100_000, key="h_qqq")
+        sx = c[3].number_input("SOXL 무한매수 계좌(원)", 0, 1_000_000_000, int(auto_soxl if auto_soxl is not None else h["soxl_acct_krw"] or 0),
+                               100_000, key="h_sx", disabled=auto_soxl is not None,
+                               help="2027 구조가 켜지면 '새 사이클' 계좌 평가로 자동 계산돼요.")
+        if st.button("H안 저장", key="h_save") and backend() == "supabase":
+            save_settings(core.SETTINGS_KEY_PLAN, {**plan, core.H_KEY: {**h, "reserve_cash_krw": res, "hold_shares": hold, "qqq_krw": qqq,
+                                                                         "soxl_acct_krw": sx}})
+            flash("H안 금액을 저장했어요.")
+            st.rerun()
+        st.caption("대기금으로 SOXL을 사거나 팔면 여기 숫자를 바꿔 주세요(현금 ↔ 주식). 신호는 반도체 지수 종가 기준이라 "
+                   "켜짐/꺼짐이 바뀐 다음 거래일에 행동해요. 시뮬레이션과 같은 규칙이에요(연구실 ⑥).")
+
+
 def page_briefing() -> None:
     page_header("BRIEFING", "발할라 브리핑", "오늘 할 일 · 지금 상태 · 이번 주 일정 · 지금까지 데이터가 알려준 것",
                 [("매일 아침 자동 갱신", ACCENT)])
@@ -1470,6 +1533,14 @@ def page_briefing() -> None:
                                   bool(core.scenario_settings(plan).get("rebought")))
     if ht:
         tasks.append(ht)
+    # H안: 추세 신호 행동
+    try:
+        if soxl and pd.notna(soxl[0]):
+            act = core.h_action(load_trend_state(), {**core.H_DEFAULT, **(plan.get(core.H_KEY) or {})}, soxl[0], fx)
+            if act["level"] == "stop":
+                tasks.append(("stop", "H안 · " + act["text"].replace("**", "")))
+    except Exception as exc:
+        LOGGER.warning("H안 점검 실패: %s", exc)
     # 2027 구조: 회복 계좌 단계 정리 가격 도달
     try:
         roles_, on_ = core.account_roles(plan)

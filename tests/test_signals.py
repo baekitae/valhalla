@@ -728,3 +728,16 @@ def test_sim_plan_trend_variants():
     g = core.sim_plan(s, up, "G", on)
     d = core.sim_plan(s, up, "D", on)
     assert g["max_accounts"] >= 2 and d["max_accounts"] == 1 and g["net"] > d["net"]
+
+
+def test_trend_state_and_h_action():
+    idx = pd.bdate_range("2025-01-01", periods=480)
+    x = pd.Series(np.r_[np.linspace(5000, 12000, 360), np.linspace(12000, 8000, 120)], index=idx)
+    stt = core.trend_state(x)
+    assert stt["on"] is False and stt["gap200"] < 0
+    a = core.h_action({**stt, "on": True}, {"reserve_cash_krw": 5_000_000, "hold_shares": 0}, 36.57, 1342.7)
+    assert a["level"] == "stop" and a["buy"] > 0
+    b = core.h_action(stt, {"reserve_cash_krw": 0, "hold_shares": 50}, 36.57, 1342.7)
+    assert b["sell"] == 50
+    p = core.h_progress({"reserve_cash_krw": 5_000_000}, 36.57, 1342.7, 6_000_000)
+    assert p.iloc[-1]["지금(원)"] == 11_000_000
