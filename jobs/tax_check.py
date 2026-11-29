@@ -20,7 +20,7 @@ def main() -> int:
     j = pd.DataFrame(core.sb_fetch_all(sb, "trade_journal"))
     j["Qty"] = j["Qty"].astype(float)
     j["Price"] = j["Price"].astype(float)
-    fx = pd.DataFrame(core.sb_fetch_all(sb, core.FX_STD_TABLE))
+    fx = pd.DataFrame(core._rows(sb.table(core.FX_STD_TABLE).select("*").order("day").limit(5000).execute()))
     fx = pd.Series(fx["usdkrw"].astype(float).values, index=pd.to_datetime(fx["day"])).sort_index()
     plan = core._rows(sb.table(core.PORTFOLIO_SETTINGS).select("*").eq("key", core.SETTINGS_KEY_PLAN).execute())[0]["value"]
     toss = float(plan.get("realized_toss_krw", 0) or 0)
