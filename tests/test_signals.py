@@ -766,3 +766,18 @@ def test_sim_plan_mix_variants_deposit_four():
     for p in ("J", "K"):
         r = core.sim_plan(s, up, p, on)
         assert r["deposited"] == 4.0 and r["final"] > 0
+
+
+def test_carry_buy_and_five_day_eval():
+    j = pd.DataFrame([
+        {"Date": "2026-12-14", "Time": "08:00:00", "Account": "9801", "Ticker": "SOXL", "Action": "Sell", "Qty": 38, "Price": 40, "Format": "3row"},
+        {"Date": "2026-12-16", "Time": "08:00:00", "Account": "9801", "Ticker": "SOXL", "Action": "Buy", "Qty": 1, "Price": 186, "Format": "3row"},
+    ])
+    assert core.carry_buy(100, 1343, 170_000, j, "9801", "2026-12-17") is None          # 1주 13만 → 평소대로
+    cb = core.carry_buy(186, 1343, 170_000, j, "9801", "2026-12-17")                    # 1주 25만
+    assert cb["qty"] in (0, 1) and "예산 이월" in cb["text"]
+    amt = pd.DataFrame([{"Account": "A", "Date": "2026-12-15", "Ticker": "SOXL", "usd": 186, "qty": 1, "krw": 250_000},
+                        {"Account": "A", "Date": "2026-12-17", "Ticker": "SOXL", "usd": 186, "qty": 1, "krw": 250_000}])
+    a = core.apply_principles(amt)
+    assert (a["판정"] == "5일 평균").all() and a["eval_krw"].iloc[-1] == 100_000
+    assert core.check_buy_principle(a, 0, 0)["share_ok"] == 100.0

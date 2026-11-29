@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.30-9"
+REQUIRED_CORE_VERSION = "2026.11.30-10"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -2079,6 +2079,7 @@ def render_principle_watch(plan: dict, journal: pd.DataFrame) -> None:
     st.dataframe(pm.style.apply(_hl, axis=1).format({"준수율(%)": "{:.1f}", "계좌당 하루 평균(원)": "{:,.0f}", "하루 합계 평균(원)": "{:,.0f}"}),
                  hide_index=True, width="stretch")
     st.caption(f"준수 = 계좌별 하루 매수가 그날 원칙의 최대 이하 (2026-11까지 30만 · 2026-12부터 H안 20만, 지금 원칙 목표 {tgt:,.0f} · 최대 {mx:,.0f}원). "
+               "1주 가격이 하루 목표보다 비싼 날(예산 이월)은 그 계좌의 최근 5거래일 평균으로 채점해요. "
                "금액은 그날 서울외국환중개 기준환율로 환산했어요. "
                "빨간 줄 = 준수율 80% 미만이거나 계좌 수가 늘어난 달. ✅ 외부 확인: 키움 '해외주식 체결내역'의 일별 매수 금액.")
     st.divider()
@@ -2236,7 +2237,8 @@ def page_ledger() -> None:
                 q = core.buy_qty_for_budget(price, fx, min(unit, plan["buy_max_krw"]), plan["buy_max_krw"])
                 over = " ⚠️원칙 초과" if unit > plan["buy_max_krw"] else ""
                 role = roles_.get(str(r["계좌"]), "무한매수") if roles_on else "무한매수"
-                todo = (f"{q['qty']}주 (≈{q['krw']:,}원){over}" if role in ("무한매수", "새 사이클")
+                cb = core.carry_buy(price, fx, float(plan["buy_target_krw"]), journal, str(r["계좌"]), now_kst().date())
+                todo = ((cb["text"] if cb else f"{q['qty']}주 (≈{q['krw']:,}원){over}") if role in ("무한매수", "새 사이클")
                         else ("회복 · 사지 않음 (단계 정리만)" if role == "회복" else "빈 계좌 · 대기"))
                 rows.append({"계좌": r["계좌"], "역할": role, "기법": r.get("기법"), **stt, "오늘 살 수량": todo})
             st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch",

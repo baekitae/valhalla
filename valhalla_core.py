@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.30-9"
+CORE_VERSION = "2026.11.30-10"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -3227,7 +3227,8 @@ def daily_buy_amounts(journal: pd.DataFrame, fx) -> pd.DataFrame:
         return pd.DataFrame(columns=["Account", "Date", "Ticker", "usd", "krw"])
     b = journal[journal["Action"] == "Buy"].copy()
     b["usd"] = b["Qty"].astype(float) * b["Price"].astype(float)
-    g = b.groupby(["Account", "Date", "Ticker"], as_index=False)["usd"].sum()
+    b["qty"] = b["Qty"].astype(float)
+    g = b.groupby(["Account", "Date", "Ticker"], as_index=False)[["usd", "qty"]].sum()
     if isinstance(fx, pd.Series) and len(fx):
         fxs = fx.dropna().sort_index()
         g["krw"] = [round(u * fx_on(fxs, d)) for u, d in zip(g["usd"], g["Date"])]
@@ -3259,6 +3260,20 @@ def apply_principles(amounts: pd.DataFrame, history: list | None = None) -> pd.D
     ps = [principle_on(d, history) for d in a["Date"]]
     a["tgt"] = [p["target"] for p in ps]
     a["hard"] = [p["max"] for p in ps]
+    # 1주 가격이 하루 목표보다 비싼 날 = 예산 이월 → 그 계좌의 최근 5거래일 평균으로 채점
+    a["px_krw"] = a["krw"] / a["qty"].where(a["qty"] > 0) if "qty" in a else np.nan
+    a["eval_krw"] = a["krw"].astype(float)
+    a["판정"] = "하루"
+    carry = a["px_krw"] > a["tgt"] if "qty" in a else pd.Series(False, index=a.index)
+    if carry.any():
+        a["_d"] = pd.to_datetime(a["Date"])
+        for i in a.index[carry]:
+            acc, d = a.at[i, "Account"], a.at[i, "_d"]
+            lo = d - pd.offsets.BDay(4)
+            win = a[(a["Account"] == acc) & (a["_d"] >= lo) & (a["_d"] <= d)]
+            a.at[i, "eval_krw"] = float(win["krw"].sum()) / 5
+            a.at[i, "판정"] = "5일 평균"
+        a = a.drop(columns=["_d"])
     return a
 
 
@@ -3268,10 +3283,11 @@ def check_buy_principle(amounts: pd.DataFrame, target: float, hard: float) -> di
         return {"days": 0, "over_hard": pd.DataFrame(), "over_target": 0, "share_ok": np.nan}
     h = amounts["hard"] if "hard" in amounts else hard
     t = amounts["tgt"] if "tgt" in amounts else target
-    over_h = amounts[amounts["krw"] > h]
-    over_t = amounts[(amounts["krw"] > t) & (amounts["krw"] <= h)]
+    k = amounts["eval_krw"] if "eval_krw" in amounts else amounts["krw"]
+    over_h = amounts[k > h]
+    over_t = amounts[(k > t) & (k <= h)]
     return {"days": len(amounts), "over_hard": over_h, "over_target": len(over_t),
-            "share_ok": round(float((amounts["krw"] <= h).mean() * 100), 1)}
+            "share_ok": round(float((k <= h).mean() * 100), 1)}
 
 
 def buy_qty_for_budget(price_usd: float, fx: float, target: float, hard: float) -> dict:
@@ -4615,8 +4631,9 @@ def principle_monthly(amounts: pd.DataFrame, target: float, hard: float) -> pd.D
         acc = int(g["Account"].nunique())
         hh = g["hard"] if "hard" in g else hard
         tt = g["tgt"] if "tgt" in g else target
-        over_h = int((g["krw"] > hh).sum())
-        over_t = int(((g["krw"] > tt) & (g["krw"] <= hh)).sum())
+        kk = g["eval_krw"] if "eval_krw" in g else g["krw"]
+        over_h = int((kk > hh).sum())
+        over_t = int(((kk > tt) & (kk <= hh)).sum())
         comp = (n - over_h) / n * 100 if n else np.nan
         warn = []
         if prev is not None and acc > prev:
@@ -5304,3 +5321,25 @@ def grade_trend_log(log: pd.DataFrame, close: pd.Series, start_krw: float = 20_0
     return {"rows": df, "trades": trades, "paper_krw": eq * start_krw, "hold_krw": last / first * (1 - fee) * start_krw,
             "cash_krw": start_krw, "start": str(t["day"].iloc[0])[:10], "hit": float(graded["맞음"].mean()) if len(graded) else None,
             "graded": int(len(graded)), "holding": sh > 0}
+
+
+def carry_buy(price_usd: float, fx: float, target: float, journal: pd.DataFrame, account: str, today,
+              ticker: str = "SOXL", cap_days: int = 5) -> dict | None:
+    """1주 가격 > 하루 목표면 '예산 이월': 사이클 시작(마지막 전량 매도 다음 날)부터 하루 목표를 적립하고
+    지금까지 산 금액을 뺀 잔액이 1주 값 이상이면 1주(이상) 매수. 쉬는 날이 길어져도 적립은 최대 cap_days일치까지만.
+    1주 가격이 목표 이하면 None (평소처럼 매일 사요)."""
+    px_krw = price_usd * fx
+    if not price_usd or px_krw <= target:
+        return None
+    j = journal[(journal["Account"].astype(str) == str(account)) & (journal["Ticker"] == ticker)] if journal is not None and not journal.empty else pd.DataFrame()
+    sells = j[j["Action"] == "Sell"]
+    start = (pd.Timestamp(sells["Date"].max()) + pd.offsets.BDay(1)) if len(sells) else (pd.Timestamp(j["Date"].min()) if len(j) else pd.Timestamp(today))
+    t = pd.Timestamp(today)
+    days = max(1, len(pd.bdate_range(start, t)))
+    buys = j[(j["Action"] == "Buy") & (pd.to_datetime(j["Date"]) >= start)]
+    spent = float((buys["Qty"].astype(float) * buys["Price"].astype(float)).sum()) * fx
+    bal = max(0.0, min(days * target - spent, cap_days * target))     # 적립 − 쓴 돈, 최대 cap_days일치
+    q = int(bal // px_krw)
+    return {"qty": q, "balance": bal, "px_krw": px_krw, "next_in": 0 if q else int(np.ceil((px_krw - bal) / target)),
+            "text": (f"예산 이월 · 오늘 {q}주 매수 (적립 {bal:,.0f}원 ≥ 1주 {px_krw:,.0f}원)" if q else
+                     f"예산 이월 · 오늘은 쉬기 (적립 {bal:,.0f}원 < 1주 {px_krw:,.0f}원, 약 {int(np.ceil((px_krw - bal) / target))}일 뒤 1주)")}
