@@ -630,3 +630,11 @@ def test_harvest_by_account_whole_first():
     h = core.harvest_by_account(10_000_000, acc, 40.0, 1300.0)
     assert h["whole"][0] == "B" and h["part"] is not None
     assert h["loss"] >= 10_000_000 and h["short"] <= 0
+
+
+def test_rebuy_method_by_scenario():
+    base = {"price": 36.57, "res_low": 46.37, "gate": {"state": "clear"}}
+    assert core.rebuy_method({**base, "code": "B"}, 6_600_000, 1334)["mode"] == "무한매수"
+    assert core.rebuy_method({**base, "code": "C", "price": 58}, 6_600_000, 1334)["mode"].startswith("절반")
+    assert core.rebuy_method({**base, "code": "B", "price": 24}, 6_600_000, 1334)["mode"] == "무한매수"
+    assert core.rebuy_method({**base, "code": "B", "gate": {"state": "wait"}}, 6_600_000, 1334)["wait"]

@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.29-4"
+REQUIRED_CORE_VERSION = "2026.11.29-5"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -1256,6 +1256,10 @@ def render_scenario(plan: dict, ins: dict, now: pd.Timestamp, fx: float) -> None
                                             ["1주 손실(원)", "확정 손실(원)", "들어오는 돈(원)"]})
             if hv["short"] > float(s["loss_krw"]) * 0.01:
                 st.warning("지금 계좌 표의 손실만으로는 그 금액을 다 채우지 못해요.", icon=":material/warning:")
+            rb = core.rebuy_method(snap, hv["cash"], fx, float(plan["buy_target_krw"]))
+            st.success(f"**판 돈 ≈{hv['cash']:,.0f}원 다시 사기 → {rb['mode']}** · {rb['why']} {rb['detail']}"
+                       + (" ⏳ 큰 발표 전후라 발표가 지나고 정하세요." if rb["wait"] else ""),
+                       icon=":material/shopping_cart:")
     with st.expander("계좌별 남은 총알 · 다음 매수가 · 익절 지정가", expanded=False):
         if acc.empty:
             st.caption("세금·사이클 페이지의 계좌 표가 비어 있어요.")

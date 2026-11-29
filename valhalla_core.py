@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.29-4"
+CORE_VERSION = "2026.11.29-5"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -4309,3 +4309,40 @@ def harvest_by_account(loss_krw: float, accounts: pd.DataFrame, price: float, fx
                 "cash": float(df["들어오는 돈(원)"].sum()) if len(df) else 0.0,
                 "short": max(0.0, need)})
     return out
+
+
+def rebuy_method(snap: dict, cash_krw: float, fx: float, unit_krw: float = 250_000, splits: int = 40,
+                 invalid: float = 25.0, confirm: float = 45.0) -> dict:
+    """12월에 판 돈을 '한 번에' 다시 살지 '무한매수'로 돌릴지 — 그날 가격·시나리오로 판정.
+
+    C·D(매물대 돌파·강한 회복) → 절반 바로 + 절반 무한매수. 그 밖(박스권·추가 하락·띠 안) → 무한매수.
+    $25 아래(바닥 시나리오 폐기) → 무한매수, 한 번에 금지."""
+    price, code = float(snap["price"]), snap.get("code")
+    per = price * fx
+    budget = unit_krw * splits
+    gate = (snap.get("gate") or {}).get("state") if isinstance(snap.get("gate"), dict) else snap.get("gate")
+    if price < invalid:
+        mode, why = "무한매수", f"종가가 무효화선 ${invalid:g} 아래예요. 바닥 시나리오가 깨졌으니 한 번에 사지 않아요."
+    elif code in ("C", "D"):
+        mode, why = "절반 바로 + 절반 무한매수", "매물대 띠를 뚫었어요(추세 전환). 분할로만 따라가면 상승을 놓치기 쉬워요."
+    elif code == "A":
+        mode, why = "무한매수", "직전 저점 아래로 밀렸어요(추가 하락). 서두를 이유가 없어요 — 하루 25만 원씩만."
+    elif price >= float(snap.get("res_low") or 1e9):
+        mode, why = "무한매수", "매물대 띠 안이에요. 본전 매도가 쏟아지는 자리라 한 번 밀리기 쉬워요."
+    elif price >= confirm:
+        mode, why = "무한매수", f"2차 확인 ${confirm:g}은 넘었지만 매물대 띠(${snap.get('res_low', 0):.2f}) 바로 아래예요. 띠를 뚫는 걸 보고 늘려요."
+    else:
+        mode, why = "무한매수", "박스권이에요. 오르내림이 반복되는 구간이라 나눠 사서 +10% 익절하는 사이클이 유리해요."
+    if mode.startswith("절반"):
+        now_krw = cash_krw / 2
+        now_qty = int(now_krw // per) if per > 0 else 0
+        rest = cash_krw - now_qty * per
+        detail = (f"오늘 {now_qty}주(≈{now_qty * per:,.0f}원) 바로 사고, 나머지 ≈{rest:,.0f}원은 "
+                  f"하루 {unit_krw:,.0f}원씩 {int(rest // unit_krw)}회로 나눠 사요.")
+    else:
+        q1 = max(1, int(unit_krw // per)) if per > 0 else 0
+        short = max(0.0, budget - cash_krw)
+        detail = (f"한 계좌({splits}분할 × {unit_krw:,.0f}원 = {budget:,.0f}원)에 모아 1회차 {q1}주(≈{q1 * per:,.0f}원)부터 시작해요."
+                  + (f" 모자란 {short:,.0f}원은 예수금·강의비로 채워요." if short > 0 else ""))
+    wait = gate in ("wait", "settle")
+    return {"mode": mode, "why": why, "detail": detail, "wait": wait}
