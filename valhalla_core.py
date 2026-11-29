@@ -4791,8 +4791,10 @@ def sim_infinite(price: pd.Series, splits: int = 40, target: float = 0.10, fee: 
     cash, qty, cost, buys, unit = 1.0, 0.0, 0.0, 0, 1.0 / splits
     eq = np.empty(len(p))
     cycles = 0
+    realized = 0.0
     for i, px in enumerate(p):
         if qty > 0 and px >= cost / qty * (1 + target):
+            realized += qty * px * (1 - fee) - cost
             cash += qty * px * (1 - fee)
             qty = cost = 0.0
             buys = 0
@@ -4810,7 +4812,7 @@ def sim_infinite(price: pd.Series, splits: int = 40, target: float = 0.10, fee: 
     imin = int(np.argmin(eq))
     rec = np.where(eq[imin:] >= 1.0)[0]
     return {"final": float(eq[-1]), "mdd": float(dd.min()), "min": float(eq.min()), "ruin": bool(eq.min() <= ruin),
-            "cycles": cycles, "recover_days": int(rec[0]) if len(rec) else None, "equity": eq}
+            "cycles": cycles, "realized": float(realized), "recover_days": int(rec[0]) if len(rec) else None, "equity": eq}
 
 
 def sim_dca(price: pd.Series, months: int, fee: float = 0.0025) -> dict:

@@ -256,6 +256,43 @@ def main() -> int:
     sb.table(core.PORTFOLIO_SETTINGS).upsert({"key": core.COMBO_KEY, "value": r4({"run_at": result["run_at"], "combos": combo})},
                                               on_conflict="key").execute()
     print("최종 비교 저장 완료")
+
+    # === 매달 수익 나오는 구조: QQQ(1배) 무한매수 vs QQQ 적립 vs SOXL 무한매수 ===
+    income = {}
+    for label, px, sp, tg in (("QQQ 무한매수 40분할 +5%", q2k, 40, 0.05), ("QQQ 무한매수 40분할 +10%", q2k, 40, 0.10),
+                              ("QQQ 무한매수 20분할 +5%", q2k, 20, 0.05), ("QQQ 무한매수 60분할 +5%", q2k, 60, 0.05),
+                              ("SOXL 무한매수 60분할 +10% (비교)", synth2k, 60, 0.10)):
+        df = core.rolling_windows(px, 504, 21, splits=sp, target=tg)
+        months_profit = []
+        for st0 in range(0, len(px) - 504, 63):
+            seg = px.iloc[st0:st0 + 504].values
+            cash, qty, cost, buys, unit = 1.0, 0.0, 0.0, 0, 1.0 / sp
+            mon = np.zeros(25)
+            for i, v in enumerate(seg):
+                if qty > 0 and v >= cost / qty * (1 + tg):
+                    mon[min(i // 21, 24)] += qty * v * 0.9975 - cost
+                    cash += qty * v * 0.9975
+                    qty = cost = 0.0
+                    buys = 0
+                    unit = cash / sp
+                elif buys < sp and cash > 1e-12:
+                    sp_ = min(unit, cash)
+                    qty += sp_ * 0.9975 / v
+                    cost += sp_
+                    cash -= sp_
+                    buys += 1
+            months_profit.append(float((mon[:24] > 0).mean()))
+        cr = {n: core.sim_infinite(px[px.index >= CRISES[n]].iloc[:504], splits=sp, target=tg) for n in crisis_keys}
+        income[label] = {**summ(df, {"realized_per_month": lambda d: float(d["realized"].median() / 24),
+                                     "cycles_per_year": lambda d: float(d["cycles"].mean() / 2)}),
+                         "months_with_profit": float(np.median(months_profit)),
+                         "crises": {k: {"final": v.get("final"), "ruin": v.get("ruin")} for k, v in cr.items()}}
+        print(label, {k: income[label].get(k) for k in ("loss_share", "median_final", "ruin_share", "realized_per_month",
+                                                         "cycles_per_year", "months_with_profit", "worst_mdd")})
+    income["QQQ 적립만 (참고)"] = {**roll["매달 나눠 사기 QQQ"], "realized_per_month": 0.0, "months_with_profit": 0.0}
+    sb.table(core.PORTFOLIO_SETTINGS).upsert({"key": "stress_income", "value": r4({"run_at": result["run_at"], "income": income})},
+                                              on_conflict="key").execute()
+    print("월 수익 구조 저장 완료")
     return 0
 
 
