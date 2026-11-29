@@ -700,3 +700,11 @@ def test_recovery_plan_and_checklist():
     assert st_[0]["됨"] and st_[1]["됨"] and st_[4]["됨"] and not st_[3]["됨"] and not st_[5]["됨"]
     roles, active = core.account_roles({})
     assert roles["9801"] == "새 사이클" and not active
+
+
+def test_sim_infinite_takes_profit_and_dca():
+    px = pd.Series([100, 95, 90, 99, 105, 110], index=pd.bdate_range("2026-01-01", periods=6), dtype=float)
+    r = core.sim_infinite(px, splits=4, target=0.10, fee=0.0)
+    assert r["cycles"] == 1 and r["final"] > 1
+    d = core.sim_dca(px, 1, fee=0.0)
+    assert abs(d["final"] - 1.10) < 1e-9

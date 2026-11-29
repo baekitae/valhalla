@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.30-3"
+REQUIRED_CORE_VERSION = "2026.11.30-4"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -4076,9 +4076,72 @@ def page_arena() -> None:
     render_rule_improvement()
 
 
+def render_stress(st_: dict) -> None:
+    """스트레스 테스트 · 비교 상대 (매달 1일 자동, 수동 실행 가능)."""
+    section("스트레스 테스트 · 비교 상대", "반도체 지수(^SOX)를 하루 3배로 만든 합성 SOXL로 2000년부터 40분할 규칙을 돌려 봤어요. "
+            "SOXL이 없던 닷컴 붕괴·금융위기까지 넣은 시험이에요.")
+    if not st_:
+        st.caption("아직 결과가 없어요. GitHub Actions '스트레스 테스트 · 비교 상대'가 매달 1일에 돌아요.")
+        return
+    pct = lambda x: f"{x * 100:+.0f}%" if x is not None else "—"
+    v = st_.get("validation") or {}
+    st.caption(f"실행 {st_.get('run_at', '')} · 합성 검증: 실제 SOXL({v.get('from', '')}~)과 일간 상관 {v.get('corr', 0):.3f}, "
+               f"연복리 합성 {pct(v.get('cagr_synth'))} vs 실제 {pct(v.get('cagr_soxl'))}. 가정: {(st_.get('assumptions') or {}).get('rule', '')}, "
+               "보수 0.95%·차입금리(FRED 3개월 국채×2)·수수료 0.25%, 2년(504거래일) 단위, 전멸 = 자금 20% 이하.")
+    b = st_.get("benchmark") or {}
+    if b and "_error" not in b:
+        st.markdown("**① 내 실제 입출금으로 비교 (원금 기준)**")
+        net = float(b.get("_net_principal") or 0)
+        rows = [{"방식": k, "지금 평가(원)": round(vv), "원금 대비": (vv / net - 1) * 100 if net else np.nan}
+                for k, vv in b.items() if not k.startswith("_")]
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch",
+                     column_config={"지금 평가(원)": st.column_config.NumberColumn(format="localized"),
+                                    "원금 대비": st.column_config.NumberColumn(format="%+.1f%%")})
+        st.caption(f"순원금 {net:,.0f}원을 입금한 날 기준환율로 바꿔 그대로 사서 들고 있었다면(수수료 0.25%, 배당 재투자, 팔지 않아 세금 없음). "
+                   f"기준일 {b.get('_asof', '')} · 환율 {b.get('_fx', 0):,.0f}원. ✅ 외부 확인: 야후 종가·서울외국환중개 환율로 누구나 다시 계산 가능.")
+    cr = st_.get("crises") or {}
+    if cr:
+        st.markdown("**② 위기 구간에서 시작했다면 (2년)**")
+        rows = [{"구간": k, "기초지수(SOX)": pct(x["underlying"] - 1), "무한매수 결과": pct(x["final"] - 1), "최대 낙폭": pct(x["mdd"]),
+                 "전멸": "💀" if x["ruin"] else "", "익절 사이클": x["cycles"],
+                 "최저점 뒤 원금 회복": f"{x['recover_days']}일" if x.get("recover_days") is not None else "못 함",
+                 "QQQ 나눠 사기": pct(x["qqq_dca_final"] - 1) if x.get("qqq_dca_final") else "—"} for k, x in cr.items()]
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    ro = st_.get("rolling") or {}
+    if ro:
+        st.markdown("**③ 2000년부터 매달 시작해 본 2년 성적 (롤링)**")
+        rows = [{"방식": k, "시작 횟수": x.get("n"), "손실로 끝난 비율": pct(x.get("loss_share")).lstrip("+"),
+                 "중간값": pct(x.get("median_final", 1) - 1), "나쁜 5%": pct(x.get("p5_final", 1) - 1),
+                 "좋은 5%": pct(x.get("p95_final", 1) - 1), "최대 낙폭(최악)": pct(x.get("worst_mdd")),
+                 "전멸 비율": pct(x.get("ruin_share")).lstrip("+") if x.get("ruin_share") is not None else "—"} for k, x in ro.items()]
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    bo = st_.get("bootstrap") or {}
+    if bo:
+        st.markdown("**④ 몬테카를로 (반도체 지수 20일 묶음을 섞은 가상 2년 × 1,000개)**")
+        m = st.columns(4)
+        m[0].metric("전멸 확률", pct(bo.get("ruin_share")).lstrip("+"), border=True)
+        m[1].metric("손실로 끝날 확률", pct(bo.get("loss_share")).lstrip("+"), border=True)
+        m[2].metric("중간 결과", pct(bo.get("median_final", 1) - 1), f"나쁜 5% {pct(bo.get('p5_final', 1) - 1)}", delta_color="off",
+                    delta_arrow="off", border=True)
+        m[3].metric("최대 낙폭 중간값", pct(bo.get("median_mdd")), f"원금 회복 못 함 {pct(bo.get('never_recover_share')).lstrip('+')}",
+                    delta_color="off", delta_arrow="off", border=True)
+    er = st_.get("eras") or []
+    if er:
+        st.markdown("**⑤ 구간별 파라미터 (걸어가기 검증)**")
+        st.dataframe(pd.DataFrame(er), hide_index=True, width="stretch",
+                     column_config={c: st.column_config.NumberColumn(format="%.2f배") for c in ("40분할+10%", "1등 값", "앞 구간 1등을 썼다면")})
+        st.caption("각 구간 안의 2년 롤링 중간값(배수). '앞 구간 1등을 썼다면'이 '40분할+10%'보다 못하면, 과거 최적값을 쫓는 건 의미가 없다는 뜻이에요. "
+                   "AI 요원은 이 시험에 아직 넣지 않았어요(요원은 실제 SOXL 데이터로만 학습돼 합성 구간 적용이 추정이 돼요).")
+
+
 def page_research() -> None:
     page_header("RESEARCH", "연구실", "점수별 과거 성적 · 섹터·유형별 비교 · 예측 장부 (매일 볼 필요는 없는 연구용 자료)",
                 [("주봉 기준", ACCENT)])
+    try:
+        render_stress(load_settings(core.STRESS_KEY, backend()))
+    except Exception as exc:
+        LOGGER.exception("스트레스 테스트 표시 실패")
+        st.warning(f"스트레스 테스트를 그리지 못했어요: {exc}")
     ticker, partner = signal_selector("res")
     with st.spinner("10년 이상 주봉 데이터로 신호를 계산하는 중…"):
         hist = load_signal_history(ticker, partner)

@@ -154,7 +154,7 @@ def main() -> int:
                  "rolling": roll, "eras": era_tbl, "bootstrap": boot, "benchmark": bench,
                  "assumptions": {"lev": 3, "expense": 0.0095, "borrow": "FRED DTB3 × 2", "fee": 0.0025, "window_days": 504,
                                  "rule": "40분할·매일 종가 매수·평단+10% 전량 익절·분할 소진 시 보유", "ruin": "자금 20% 이하"}})
-    sb.table(core.PORTFOLIO_SETTINGS).upsert({"key": core.STRESS_KEY, "value": result}).execute()
+    sb.table(core.PORTFOLIO_SETTINGS).upsert({"key": core.STRESS_KEY, "value": result}, on_conflict="key").execute()
     print("저장 완료")
     return 0
 
