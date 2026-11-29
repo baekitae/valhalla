@@ -4273,7 +4273,7 @@ def tax_cost_by_account(journal: pd.DataFrame, fx: pd.Series | None, ticker: str
 
 
 def harvest_by_account(loss_krw: float, accounts: pd.DataFrame, price: float, fx: float,
-                       prefer_partial: str | None = None) -> dict:
+                       prefer_partial=None) -> dict:
     """손절할 금액 → 손실이 큰 계좌부터 '통째로' 팔고, 모자라면 다음 계좌에서 필요한 만큼만.
 
     accounts = [Account, Qty, CostKRW(1주 세금 기준 원가, 원)] — 없으면 AvgUSD × 지금 환율.
@@ -4289,7 +4289,8 @@ def harvest_by_account(loss_krw: float, accounts: pd.DataFrame, price: float, fx
     a["CostKRW"] = a["CostKRW"].fillna(a.get("AvgUSD", 0) * fx)
     a["per"] = a["CostKRW"].astype(float) - price * fx
     a["Qty"] = np.floor(a["Qty"].astype(float))
-    a["_tie"] = (a["Account"].astype(str) == str(prefer_partial or "")).astype(int)   # 손실이 같으면 이 계좌를 마지막(일부)으로
+    order = [str(x) for x in (prefer_partial if isinstance(prefer_partial, (list, tuple)) else ([prefer_partial] if prefer_partial else []))]
+    a["_tie"] = [order.index(str(x)) if str(x) in order else len(order) for x in a["Account"]]   # 손실이 같으면 정한 순서대로
     a["_per"] = a["per"].round(0)
     a = a[(a["per"] > 0) & (a["Qty"] > 0)].sort_values(["_per", "_tie"], ascending=[False, True]).reset_index(drop=True)
     need, rows = float(loss_krw), []
@@ -4356,6 +4357,7 @@ def rebuy_method(snap: dict, cash_krw: float, fx: float, unit_krw: float = 250_0
 
 
 # 12월 손실 실현 일정: 1차 기간(발표 소화 뒤) · 데드라인(연내 결제 마감 하루 전 여유)
+HARVEST_ORDER_DEFAULT = ["9801", "1682", "3261", "2939"]   # 손실이 같을 때 파는 순서 (앞 3개 통째로 · 2939 일부)
 HARVEST_WINDOW_KEY = "harvest_window"
 HARVEST_WINDOW_DEFAULT = {"start": "12-11", "end": "12-17", "deadline": "12-28"}
 
@@ -4492,7 +4494,7 @@ def tax_year_summary(sells: pd.DataFrame, year: int) -> dict:
 
 
 def harvest_fifo(loss_krw: float, lots: pd.DataFrame, price: float, fx_sell: float, ticker: str = "SOXL",
-                 fee_rate: float = 0.0, prefer_partial: str | None = None) -> pd.DataFrame:
+                 fee_rate: float = 0.0, prefer_partial=None) -> pd.DataFrame:
     """선입선출일 때 계좌별로 팔면 생기는 손실: 계좌의 '가장 오래된 묶음'부터 팔려요.
     손실이 큰 계좌부터 통째로, 모자라면 다음 계좌에서 일부. [계좌, 팔 주식, 확정 손실, 들어오는 돈]."""
     l = lots[(lots["Ticker"] == ticker)].copy()
@@ -4504,7 +4506,8 @@ def harvest_fifo(loss_krw: float, lots: pd.DataFrame, price: float, fx_sell: flo
         qty = int(np.floor(g["Qty"].sum() + 1e-9))
         full = float((g["CostKRW"] * g["Qty"]).sum()) - g["Qty"].sum() * per_sh
         accs.append((acc, qty, full, g))
-    accs.sort(key=lambda a: (-round(a[2] / max(a[1], 1)), str(a[0]) == str(prefer_partial or "")))
+    order = [str(x) for x in (prefer_partial if isinstance(prefer_partial, (list, tuple)) else ([prefer_partial] if prefer_partial else []))]
+    accs.sort(key=lambda a: (-round(a[2] / max(a[1], 1)), order.index(str(a[0])) if str(a[0]) in order else len(order)))
     need, rows = float(loss_krw), []
     for acc, qty, full, g in accs:
         if need <= 0:

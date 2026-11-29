@@ -1248,7 +1248,7 @@ def render_scenario(plan: dict, ins: dict, now: pd.Timestamp, fx: float) -> None
         std = load_fx_std(backend())
         fx_tax = float(std.iloc[-1]) if len(std) else fx
         hv = core.harvest_by_account(float(s["loss_krw"]), base, snap["price"] * (1 - core.TAX_FEE_RATE), fx_tax,
-                                     prefer_partial=str(plan.get("harvest_partial_account", "2939")))
+                                     prefer_partial=plan.get("harvest_order", core.HARVEST_ORDER_DEFAULT))
         if hv["shares"]:
             plan_txt = (f"계좌 **{', '.join(hv['whole'])}** 통째로" if hv["whole"] else "") + \
                        (f"{' + ' if hv['whole'] else ''}**{hv['part'][0]}에서 {hv['part'][1]}주**" if hv["part"] else "")
@@ -1657,7 +1657,7 @@ def render_tax_check(plan: dict, journal: pd.DataFrame, year: int) -> None:
         if pd.notna(price):
             st.markdown(f"**지금 가격 \\${price:.2f}에서 필요한 손절액만큼 팔 때 — 두 방식 나란히**")
             c = st.columns(2)
-            pref = str(plan.get("harvest_partial_account", "2939"))
+            pref = plan.get("harvest_order", core.HARVEST_ORDER_DEFAULT)
             for col, method, need, title in ((c[0], "avg", need_avg, "이동평균"), (c[1], "fifo", need_fifo, "선입선출 (키움)")):
                 lots = plans.get(method)
                 if lots is None:
