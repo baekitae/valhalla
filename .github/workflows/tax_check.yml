@@ -1,0 +1,25 @@
+name: 세금 검증 리포트 (수동)
+
+on:
+  workflow_dispatch:
+    inputs:
+      price:
+        description: "SOXL 가정 가격"
+        default: "36.57"
+
+jobs:
+  tax:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install pandas numpy supabase
+      - env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          PRICE: ${{ inputs.price }}
+        run: python jobs/tax_check.py
