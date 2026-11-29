@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.30-5"
+REQUIRED_CORE_VERSION = "2026.11.30-6"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -4144,7 +4144,25 @@ def render_stress_plans(sp: dict) -> None:
     pct = lambda x: "—" if x is None else f"{x * 100:+.0f}%"
     share = lambda x: "—" if x is None else f"{x * 100:.0f}%"
     won = lambda u: "—" if u is None else f"{u * 1000:,.0f}만"
-    tabs = st.tabs(["① 계좌 늘리기 vs 고정", "② 분할 수", "③ 1배 상품 섞기"])
+    tabs = st.tabs(["④ 최종 비교 · 2026 방식 vs 2027 조합", "① 계좌 늘리기 vs 고정", "② 분할 수", "③ 1배 상품 섞기"])
+    with tabs[0]:
+        cb = (load_settings(core.COMBO_KEY, backend()) or {}).get("combos") or {}
+        if not cb:
+            st.caption("최종 비교 결과가 아직 없어요.")
+        else:
+            rows = []
+            for k, x in cb.items():
+                rr = x.get("real_2025") or {}
+                rows.append({"방식": k, "손실로 끝난 비율": share(x.get("loss_share")), "중간 결과": pct(x.get("median_final", 1) - 1),
+                             "나쁜 5%": pct(x.get("p5_final", 1) - 1), "전멸(롤링)": share(x.get("ruin_share")),
+                             "전멸(몬테카를로)": share(x.get("boot_ruin")), "보통 최대 손실액": won(x.get("median_worst_loss_units")),
+                             "최악 손실액": won(x.get("worst_loss_units")),
+                             "실제 2025-03~지금": pct((rr.get("final") or 1) - 1),
+                             **{n: ("💀 " if v.get("ruin") else "") + pct((v.get("final") or 1) - 1) for n, v in (x.get("crises") or {}).items()}})
+            st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+            st.caption("모두 '넣은 돈 대비'. 손실액은 계좌 1개 = 1,000만 원 기준. '실제 2025-03~지금'은 첫 계좌를 연 날부터 실제 SOXL·QQQ 가격으로 돌린 결과예요. "
+                       "몬테카를로는 반도체 지수와 QQQ를 같은 날짜 묶음으로 섞은 가상 2년 500개.")
+    tabs = tabs[1:]
     with tabs[0]:
         rows = []
         for k, x in (sp.get("sizing") or {}).items():
