@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.29-2"
+CORE_VERSION = "2026.11.29-3"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -4049,3 +4049,181 @@ def feedback_notes(year_rows: pd.DataFrame, cycles: pd.DataFrame, principle: dic
             if len(stuck):
                 notes.append(f"진행 중(미완주) 사이클 {len(stuck)}개, 평균 매수 {stuck['매수 횟수'].mean():.0f}회 — 분할 계획보다 많이 샀는지 확인하세요.")
     return notes
+
+
+# ==========================================================================
+# 25. 입출금 원금 (키움 거래내역 CSV의 '입출금' 줄) · 원금 대비 손익
+#     외부 입금/출금만 원금으로 세고, 계좌끼리 옮긴 돈은 '계좌 간 이동'으로 따로 둡니다.
+# ==========================================================================
+CASHFLOW_KEY = "cashflows"
+CASH_IN_MEMOS = ("이체입금(지급결제)", "이체오픈뱅킹입금")
+CASH_OUT_MEMOS = ("이체출금", "이체오픈뱅킹출금", "대체TOSS출금")
+CASH_MOVE_IN = ("대체입금", "대체외화입금")
+CASH_MOVE_OUT = ("대체출금", "대체외화출금")
+CASHFLOW_COLS = ["Account", "Date", "Time", "Currency", "Memo", "Amount", "Kind"]
+
+
+def cashflow_kind(memo: str) -> str:
+    memo = str(memo).strip()
+    if memo in CASH_IN_MEMOS:
+        return "입금"
+    if memo in CASH_OUT_MEMOS:
+        return "출금"
+    if memo in CASH_MOVE_IN:
+        return "이동입"
+    if memo in CASH_MOVE_OUT:
+        return "이동출"
+    return "기타"            # 이자·세금·배당·환전정산·이벤트·소액인증
+
+
+def cash_account_tag(filename: str, account_override: str | None = None) -> str:
+    """'16820101.csv' 같은 키움 파일명 → '1682' (매매 일지 계좌 이름과 같은 앞 4자리)."""
+    if account_override and str(account_override).strip():
+        return str(account_override).strip()
+    tag = extract_account_tag(filename)
+    return tag[:4] if tag != "Default" and len(tag) >= 4 else tag
+
+
+def parse_kiwoom_cashflows(file_bytes: bytes, filename: str, account_override: str | None = None):
+    """키움 거래내역(3줄 형식) CSV → (입출금 DataFrame, 마지막 잔고 dict, 통계).
+
+    잔고 = 파일의 마지막 기록 뒤 예수금(원) · 외화예수금($)."""
+    stats = {"rows": 0, "format": None}
+    raw = None
+    for enc in ENCODINGS:
+        try:
+            raw = pd.read_csv(io.BytesIO(file_bytes), encoding=enc, header=None, names=range(40),
+                              engine="python", dtype=str, keep_default_na=False)
+            break
+        except (UnicodeDecodeError, pd.errors.ParserError, ValueError):
+            continue
+    empty = pd.DataFrame(columns=CASHFLOW_COLS)
+    if raw is None or raw.empty:
+        return empty, {}, stats
+    start = None
+    for idx, first in enumerate(raw[0].astype(str).str.strip()):
+        if first == "거래일자":
+            start = idx + 3
+            break
+    if start is None:
+        return empty, {}, stats
+    stats["format"] = "3row"
+    account = cash_account_tag(filename, account_override)
+    rows = raw.iloc[start:].reset_index(drop=True)
+    flows, last, last_usd = [], None, None
+    for i in range(0, len(rows) - 2, 3):
+        r1, r2, r3 = rows.iloc[i], rows.iloc[i + 1], rows.iloc[i + 2]
+        date = normalize_date(r1[0])
+        if date is None:
+            continue
+        tm = normalize_time(r2[10])
+        try:          # 예수금(원)은 모든 줄에, 외화예수금($)은 달러 줄에만 제대로 찍혀요
+            krw_bal = (date, tm, _num(r2[4] or 0))
+            if last is None or krw_bal[:2] >= last[:2]:
+                last = krw_bal
+            if str(r1[2]).strip().upper() == "USD":
+                usd_bal = (date, tm, _num(r2[5] or 0))
+                if last_usd is None or usd_bal[:2] >= last_usd[:2]:
+                    last_usd = usd_bal
+        except ValueError:
+            pass
+        if str(r1[1]).strip() != "입출금":
+            continue
+        cur = str(r1[2]).strip().upper()
+        try:
+            amt = _num(r1[4] if cur == "KRW" else r3[4])
+        except ValueError:
+            continue
+        memo = str(r2[1]).strip()
+        flows.append({"Account": account, "Date": date, "Time": tm, "Currency": cur,
+                      "Memo": memo, "Amount": amt, "Kind": cashflow_kind(memo)})
+    stats["rows"] = len(flows)
+    bal = {"date": last[0], "time": last[1], "krw": last[2], "usd": last_usd[2] if last_usd else 0.0} if last else {}
+    return pd.DataFrame(flows, columns=CASHFLOW_COLS), bal, stats
+
+
+def merge_cashflows(old_rows: list | None, new: pd.DataFrame) -> pd.DataFrame:
+    """같은 파일을 여러 번 올려도 한 번만 세요 (모든 칸이 같은 줄은 하나로)."""
+    old = pd.DataFrame(old_rows or [], columns=CASHFLOW_COLS)
+    both = pd.concat([old, new[CASHFLOW_COLS] if not new.empty else old.iloc[0:0]], ignore_index=True)
+    if both.empty:
+        return both
+    both["Amount"] = both["Amount"].astype(float).round(2)
+    both["Account"] = both["Account"].astype(str)
+    return both.drop_duplicates().sort_values(["Account", "Date", "Time"]).reset_index(drop=True)
+
+
+def merge_balances(old: dict | None, new: dict) -> dict:
+    """계좌별로 더 최근 잔고만 남겨요."""
+    out = dict(old or {})
+    for acc, b in (new or {}).items():
+        cur = out.get(acc)
+        if not b:
+            continue
+        if not cur or (b["date"], b["time"]) >= (cur.get("date", ""), cur.get("time", "")):
+            out[acc] = b
+    return out
+
+
+def _fx_on(fx_hist, date: str, fx_now: float) -> float:
+    if fx_hist is None or len(fx_hist) == 0:
+        return fx_now
+    s = fx_hist.copy()
+    s.index = pd.to_datetime(s.index).tz_localize(None) if getattr(s.index, "tz", None) else pd.to_datetime(s.index)
+    s = s[s.index <= pd.Timestamp(date)]
+    return float(s.iloc[-1]) if len(s) else fx_now
+
+
+def flows_krw(flows: pd.DataFrame, fx_hist=None, fx_now: float = 1350.0) -> pd.DataFrame:
+    """달러 줄은 그날 환율로 원화 환산한 'KRW' 칸을 붙여요."""
+    f = flows.copy()
+    if f.empty:
+        f["KRW"] = []
+        return f
+    f["Amount"] = f["Amount"].astype(float)
+    f["KRW"] = [a if c == "KRW" else a * _fx_on(fx_hist, d, fx_now)
+                for a, c, d in zip(f["Amount"], f["Currency"], f["Date"])]
+    return f
+
+
+def principal_table(flows: pd.DataFrame, balances: dict, stock_krw: dict, fx_now: float,
+                    fx_hist=None) -> pd.DataFrame:
+    """계좌별 원금 대비 손익.
+
+    순원금 = 외부 입금 − 외부 출금 + 계좌 간 이동(들어옴 − 나감).
+    평가 = 주식 평가(원) + 마지막 잔고의 예수금 + 외화예수금 × 지금 환율."""
+    f = flows_krw(flows, fx_hist, fx_now)
+    accs = sorted(set(f["Account"].astype(str)) | set(balances or {}) | set(stock_krw or {}))
+    rows = []
+    for acc in accs:
+        g = f[f["Account"].astype(str) == acc]
+        s = lambda k: float(g.loc[g["Kind"] == k, "KRW"].sum())
+        dep, wd, mv = s("입금"), s("출금"), s("이동입") - s("이동출")
+        b = (balances or {}).get(acc) or {}
+        cash = float(b.get("krw", 0) or 0) + float(b.get("usd", 0) or 0) * fx_now
+        stock = float((stock_krw or {}).get(acc, 0) or 0)
+        net = dep - wd + mv
+        val = stock + cash
+        first_in = g.loc[g["Kind"] == "입금", "Date"].min() if (g["Kind"] == "입금").any() else None
+        first_out = g.loc[g["Kind"] == "출금", "Date"].min() if (g["Kind"] == "출금").any() else None
+        rows.append({"계좌": acc, "넣은 돈": dep, "뺀 돈": wd, "계좌 간 이동": mv, "순원금": net,
+                     "주식 평가": stock, "현금": cash, "지금 평가": val, "손익": val - net,
+                     "손익률(%)": (val - net) / net * 100 if net > 0 else np.nan,
+                     "잔고 기준일": b.get("date", ""),
+                     "_early_out": bool(first_out and (first_in is None or first_out < first_in))})
+    return pd.DataFrame(rows)
+
+
+def principal_by_year(flows: pd.DataFrame, fx_hist=None, fx_now: float = 1350.0) -> pd.DataFrame:
+    f = flows_krw(flows, fx_hist, fx_now)
+    if f.empty:
+        return pd.DataFrame(columns=["연도", "넣은 돈", "뺀 돈", "순원금", "누적 순원금"])
+    f["연도"] = f["Date"].astype(str).str[:4]
+    out = []
+    for y, g in f.groupby("연도"):
+        dep = float(g.loc[g["Kind"] == "입금", "KRW"].sum())
+        wd = float(g.loc[g["Kind"] == "출금", "KRW"].sum())
+        out.append({"연도": y, "넣은 돈": dep, "뺀 돈": wd, "순원금": dep - wd})
+    t = pd.DataFrame(out)
+    t["누적 순원금"] = t["순원금"].cumsum()
+    return t

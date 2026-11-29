@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.29-2"
+REQUIRED_CORE_VERSION = "2026.11.29-3"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -718,6 +718,13 @@ def sync_kiwoom(files, account: str) -> None:
             parsed.append(df)
     for note in notes:
         st.caption(note)
+    if backend() == "supabase":
+        try:
+            n = save_cashflow_files(files, account, quiet=True)
+            if n:
+                st.caption(f"입출금 {n:,}줄도 원금 장부에 넣었어요 (세금 · 사이클 → 연도별 성적).")
+        except Exception as exc:
+            LOGGER.warning("입출금 저장 실패: %s", exc)
     if not parsed:
         st.warning("병합할 체결 내역이 없습니다.")
         return
@@ -1550,6 +1557,95 @@ def load_closes(tickers: tuple[str, ...]) -> dict[str, pd.Series]:
     return out
 
 
+def save_cashflow_files(files, account: str = "", quiet: bool = False) -> int:
+    """키움 거래내역 CSV의 입출금 줄 → 설정 'cashflows'에 저장(중복 제거). 새로 더한 줄 수를 돌려줘요."""
+    store = load_settings(core.CASHFLOW_KEY, backend())
+    old_rows = store.get("rows") or []
+    flows, bals = [], {}
+    for f in files:
+        df, bal, stats = core.parse_kiwoom_cashflows(f.getvalue(), f.name, account)
+        if stats["format"] is None:
+            continue
+        acc = core.cash_account_tag(f.name, account)
+        bals = core.merge_balances(bals, {acc: bal})
+        if not df.empty:
+            flows.append(df)
+        if not quiet:
+            st.caption(f"{f.name} → 계좌 {acc}: 입출금 {stats['rows']}줄 · 잔고 {bal.get('date', '—')}")
+    if not flows and not bals:
+        return 0
+    new = pd.concat(flows, ignore_index=True) if flows else pd.DataFrame(columns=core.CASHFLOW_COLS)
+    merged = core.merge_cashflows(old_rows, new)
+    save_settings(core.CASHFLOW_KEY, {"rows": merged.to_dict("records"),
+                                      "balances": core.merge_balances(store.get("balances"), bals)})
+    return len(merged) - len(old_rows)
+
+
+def render_principal(journal: pd.DataFrame) -> None:
+    """원금 대비 손익: 키움 거래내역의 실제 입금·출금으로 계좌별 순원금을 세고 지금 평가액과 비교."""
+    st.markdown("#### 원금 대비 손익 (실제 넣고 뺀 돈 기준)")
+    store = load_settings(core.CASHFLOW_KEY, backend())
+    with st.expander("거래내역 CSV 올리기 (입출금 포함)", expanded=not store.get("rows"), icon=":material/upload_file:"):
+        files = st.file_uploader("키움 '거래내역' CSV (여러 계좌·여러 해 한꺼번에 가능)", type=["csv"],
+                                 accept_multiple_files=True, key="cash_files")
+        acc = st.text_input("계좌 (선택)", key="cash_acc", placeholder="비우면 파일명 앞 4자리 (16820101.csv → 1682)")
+        st.caption("같은 파일을 다시 올려도 두 번 세지 않아요. 매매 줄도 함께 일지에 넣으려면 사이드바 '키움 CSV 동기화'에 같은 파일을 올리세요.")
+        if st.button("입출금 계산·저장", type="primary", disabled=not files, key="cash_save") and backend() == "supabase":
+            n = save_cashflow_files(files, acc)
+            flash(f"입출금 {n:+,}줄을 저장했어요.")
+            st.rerun()
+    rows = store.get("rows") or []
+    if not rows:
+        st.caption("아직 입출금 기록이 없어요. 위에 거래내역 CSV를 올리면 계좌별 원금이 자동으로 계산돼요.")
+        return
+    flows = pd.DataFrame(rows, columns=core.CASHFLOW_COLS)
+    balances = store.get("balances") or {}
+    fx_now = fetch_usdkrw() or 1350.0
+    fx_hist = load_fx_history()
+    pos = core.positions_by_account(journal) if journal is not None and not journal.empty else pd.DataFrame()
+    stock = {}
+    if not pos.empty:
+        pos = pos[pos["Qty"] > 1e-9]
+        snap = load_snapshot(tuple(sorted(set(pos["Ticker"])))) if len(pos) else {}
+        for _, r in pos.iterrows():
+            px = (snap.get(r["Ticker"]) or (np.nan,))[0]
+            if pd.notna(px):
+                stock[str(r["Account"])] = stock.get(str(r["Account"]), 0.0) + float(r["Qty"]) * float(px) * fx_now
+    tbl = core.principal_table(flows, balances, stock, fx_now, fx_hist)
+    for c in ["넣은 돈", "뺀 돈", "계좌 간 이동", "순원금", "주식 평가", "현금", "지금 평가", "손익"]:
+        tbl[c] = tbl[c].round(0)
+    tot = tbl[["넣은 돈", "뺀 돈", "순원금", "주식 평가", "현금", "지금 평가", "손익"]].sum()
+    pct = tot["손익"] / tot["순원금"] * 100 if tot["순원금"] > 0 else np.nan
+    m = st.columns(4)
+    m[0].metric("순원금 (넣은 돈 − 뺀 돈)", fmt_krw(tot["순원금"]),
+                f"입금 {fmt_krw(tot['넣은 돈'])} · 출금 {fmt_krw(tot['뺀 돈'])}", delta_color="off", delta_arrow="off", border=True)
+    m[1].metric("지금 평가", fmt_krw(tot["지금 평가"]), f"주식 {fmt_krw(tot['주식 평가'])} · 현금 {fmt_krw(tot['현금'])}",
+                delta_color="off", delta_arrow="off", border=True)
+    m[2].metric("원금 대비 손익", fmt_krw(tot["손익"]), f"{pct:+.1f}%" if pd.notna(pct) else None, border=True)
+    m[3].metric("돈 넣은 계좌", f"{int((tbl['순원금'] > 0).sum())}개", f"환율 {fx_now:,.0f}원", delta_color="off",
+                delta_arrow="off", border=True)
+    money = {c: st.column_config.NumberColumn(format="localized") for c in
+             ["넣은 돈", "뺀 돈", "계좌 간 이동", "순원금", "주식 평가", "현금", "지금 평가", "손익"]}
+    st.dataframe(tbl.drop(columns=["_early_out"]), hide_index=True, width="stretch",
+                 column_config={**money, "손익률(%)": st.column_config.NumberColumn(format="%+.1f%%")})
+    yt = core.principal_by_year(flows, fx_hist, fx_now).round(0)
+    with st.expander("연도별 입금·출금", expanded=False):
+        st.dataframe(yt, hide_index=True, width="stretch",
+                     column_config={c: st.column_config.NumberColumn(format="localized") for c in yt.columns if c != "연도"})
+        st.dataframe(flows[flows["Kind"] != "기타"].sort_values(["Date", "Time"]), hide_index=True, width="stretch")
+    early = tbl.loc[tbl["_early_out"], "계좌"].tolist()
+    last = max((b.get("date", "") for b in balances.values()), default="")
+    notes = [f"현금은 파일 마지막 잔고({last}) 기준이에요. 그 뒤에 넣거나 뺀 돈은 최신 거래내역을 올려야 원금·현금에 반영돼요.",
+             "외부 입금(지급결제·오픈뱅킹)과 출금(이체·오픈뱅킹·토스)만 원금으로 세요. 계좌끼리 옮긴 돈은 '계좌 간 이동'(달러는 그날 환율), "
+             "이자·배당·세금·환전정산은 원금이 아니라 손익이에요.",
+             "주식 평가는 매매 일지 보유 수량 × 지금 가격 × 지금 환율이에요."]
+    if early:
+        notes.append(f"{', '.join(early)} 계좌는 파일 첫 입금보다 출금이 먼저예요 — 파일 시작 전부터 있던 돈이 있어서 실제 원금은 조금 더 많아요. "
+                     "더 이전 해 거래내역을 올리면 정확해져요.")
+    st.caption(" ".join(notes))
+    st.divider()
+
+
 def render_performance(plan: dict, journal: pd.DataFrame) -> None:
     """연도별·월별 성적표 + 피드백 + 연도 목표 (키움 매매 일지 기준)."""
     if journal is None or journal.empty:
@@ -1665,6 +1761,11 @@ def page_ledger() -> None:
     price = (load_snapshot(("SOXL",)).get("SOXL") or (np.nan,))[0]
     t1, t2, t3 = st.tabs(["무한매수 사이클", "세금 장부 · 12월 손실 실현", "연도별 성적 · 목표"])
     with t3:
+        try:
+            render_principal(journal)
+        except Exception as exc:
+            LOGGER.exception("원금 계산 실패")
+            st.warning(f"원금 대비 손익을 그리지 못했어요: {exc}")
         try:
             render_performance(plan, journal)
         except Exception as exc:

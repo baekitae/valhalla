@@ -608,3 +608,18 @@ def test_performance_book():
     assert len(sells) == 1 and len(cy) == 2 and cy.iloc[0]["끝"] == "2026-02-10" and cy.iloc[1]["끝"] == "진행 중"
     notes = core.feedback_notes(m, cy, {"days": 3, "share_ok": 66.7, "over_hard": pd.DataFrame([1])}, 2026)
     assert any("원칙" in n for n in notes) and any("사이클" in n for n in notes)
+
+
+def test_principal_table_counts_only_external_flows():
+    flows = pd.DataFrame([
+        {"Account": "1", "Date": "2026-01-01", "Time": "", "Currency": "KRW", "Memo": "이체입금(지급결제)", "Amount": 1_000_000, "Kind": "입금"},
+        {"Account": "1", "Date": "2026-01-02", "Time": "", "Currency": "KRW", "Memo": "대체출금", "Amount": 300_000, "Kind": "이동출"},
+        {"Account": "2", "Date": "2026-01-02", "Time": "", "Currency": "KRW", "Memo": "대체입금", "Amount": 300_000, "Kind": "이동입"},
+        {"Account": "1", "Date": "2026-01-03", "Time": "", "Currency": "KRW", "Memo": "예탁금이용료(이자)입금", "Amount": 50, "Kind": "기타"},
+        {"Account": "1", "Date": "2026-02-01", "Time": "", "Currency": "KRW", "Memo": "이체오픈뱅킹출금", "Amount": 200_000, "Kind": "출금"},
+    ])
+    t = core.principal_table(flows, {"1": {"date": "2026-02-01", "krw": 100_000, "usd": 0}}, {"2": 250_000}, 1300.0).set_index("계좌")
+    assert t.loc["1", "순원금"] == 500_000 and t.loc["2", "순원금"] == 300_000
+    assert t["순원금"].sum() == 800_000          # 계좌 간 이동은 합치면 0
+    assert t.loc["1", "손익"] == 100_000 - 500_000
+    assert core.cashflow_kind("대체TOSS출금") == "출금" and core.cashflow_kind("대체외화입금") == "이동입"
