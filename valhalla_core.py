@@ -4760,3 +4760,132 @@ def harvest_checklist(journal: pd.DataFrame, kiwoom_rows: pd.DataFrame | None, p
          "설명": "체크하면 계좌 역할(새 사이클·회복·빈 계좌)이 켜져요" if not rebought else "적용 중"},
     ]
     return steps
+
+
+# ==========================================================================
+# 33. 스트레스 테스트: 합성 3배 ETF(2000~) · 무한매수 40분할 · 롤링/부트스트랩 · 비교 상대
+# ==========================================================================
+STRESS_KEY = "stress_test"
+
+
+def synth_leveraged(close: pd.Series, lev: float = 3.0, expense: float = 0.0095, rate=0.02) -> pd.Series:
+    """기초지수 일간 수익률 × lev − 운용보수 − (lev−1)×차입금리 (일할). rate = 연율 숫자 또는 날짜별 시리즈(소수)."""
+    c = close.dropna().sort_index()
+    r = c.pct_change().dropna()
+    if isinstance(rate, pd.Series):
+        rr = rate.reindex(r.index).ffill().bfill().fillna(0.02)
+    else:
+        rr = pd.Series(float(rate), index=r.index)
+    lr = lev * r - expense / 252 - (lev - 1) * rr / 252
+    lr = lr.clip(lower=-0.99)
+    return (1 + lr).cumprod().rename("synth") * 100
+
+
+def sim_infinite(price: pd.Series, splits: int = 40, target: float = 0.10, fee: float = 0.0025,
+                 ruin: float = 0.2) -> dict:
+    """무한매수 ①: 매일 종가에 (사이클 시작 자금/분할) 매수, 종가 ≥ 평단×(1+목표)면 전량 매도 → 다음 날 새 사이클.
+    분할을 다 쓰면 목표가까지 보유만. 자금 1로 시작(복리). 돌려주는 것: 최종 배수·최대 낙폭·전멸 여부·사이클 수·최저점 뒤 회복 일수."""
+    p = price.dropna().values.astype(float)
+    if len(p) < 2:
+        return {}
+    cash, qty, cost, buys, unit = 1.0, 0.0, 0.0, 0, 1.0 / splits
+    eq = np.empty(len(p))
+    cycles = 0
+    for i, px in enumerate(p):
+        if qty > 0 and px >= cost / qty * (1 + target):
+            cash += qty * px * (1 - fee)
+            qty = cost = 0.0
+            buys = 0
+            cycles += 1
+            unit = cash / splits
+        elif buys < splits and cash > 1e-12:
+            spend = min(unit, cash)
+            qty += spend * (1 - fee) / px
+            cost += spend
+            cash -= spend
+            buys += 1
+        eq[i] = cash + qty * px
+    peak = np.maximum.accumulate(eq)
+    dd = eq / peak - 1
+    imin = int(np.argmin(eq))
+    rec = np.where(eq[imin:] >= 1.0)[0]
+    return {"final": float(eq[-1]), "mdd": float(dd.min()), "min": float(eq.min()), "ruin": bool(eq.min() <= ruin),
+            "cycles": cycles, "recover_days": int(rec[0]) if len(rec) else None, "equity": eq}
+
+
+def sim_dca(price: pd.Series, months: int, fee: float = 0.0025) -> dict:
+    """같은 자금 1을 months 달에 나눠 매달 첫 거래일에 사기 (보유만)."""
+    p = price.dropna()
+    if p.empty:
+        return {}
+    firsts = p.groupby([p.index.year, p.index.month]).head(1).index[:months]
+    cash, qty, unit = 1.0, 0.0, 1.0 / max(len(firsts), 1)
+    eq = []
+    fs = set(firsts)
+    for d, px in p.items():
+        if d in fs and cash > 1e-12:
+            spend = min(unit, cash)
+            qty += spend * (1 - fee) / px
+            cash -= spend
+        eq.append(cash + qty * px)
+    eq = np.array(eq)
+    return {"final": float(eq[-1]), "mdd": float((eq / np.maximum.accumulate(eq) - 1).min()), "min": float(eq.min())}
+
+
+def rolling_windows(price: pd.Series, window: int = 504, step: int = 21, fn=None, **kw) -> pd.DataFrame:
+    p = price.dropna()
+    rows = []
+    for s in range(0, len(p) - window, step):
+        seg = p.iloc[s:s + window]
+        r = (fn or sim_infinite)(seg, **kw)
+        if r:
+            rows.append({"start": seg.index[0], **{k: v for k, v in r.items() if k != "equity"}})
+    return pd.DataFrame(rows)
+
+
+def block_bootstrap(returns: pd.Series, n_paths: int = 1000, length: int = 504, block: int = 20, seed: int = 7) -> np.ndarray:
+    """일간 수익률을 block 일 묶음째로 뽑아 이어 붙인 가상 경로들 (n_paths × length) — 수익률 배열."""
+    r = returns.dropna().values
+    rng = np.random.default_rng(seed)
+    nb = int(np.ceil(length / block))
+    starts = rng.integers(0, len(r) - block, size=(n_paths, nb))
+    out = np.stack([np.concatenate([r[s:s + block] for s in row])[:length] for row in starts])
+    return out
+
+
+def summarize_runs(df: pd.DataFrame) -> dict:
+    if df is None or df.empty:
+        return {}
+    rec = df["recover_days"].dropna() if "recover_days" in df else pd.Series(dtype=float)
+    out = {"n": int(len(df)), "loss_share": float((df["final"] < 1).mean()), "median_final": float(df["final"].median()),
+           "p5_final": float(df["final"].quantile(0.05)), "p95_final": float(df["final"].quantile(0.95)),
+           "median_mdd": float(df["mdd"].median()), "worst_mdd": float(df["mdd"].min())}
+    if "ruin" in df:
+        out["ruin_share"] = float(df["ruin"].mean())
+    if "recover_days" in df:
+        out["never_recover_share"] = float(df["recover_days"].isna().mean())
+        out["median_recover_days"] = float(rec.median()) if len(rec) else None
+    return out
+
+
+def cashflow_benchmark(flows: pd.DataFrame, closes: dict, fx: pd.Series, fx_now: float, fee: float = 0.0025) -> dict:
+    """실제 외부 입금·출금(원)을 그날 기준환율로 바꿔 각 종목에 넣고 뺐다면 지금 평가(원)는? {종목: 원}."""
+    f = flows[flows["Kind"].isin(["입금", "출금"])].copy()
+    f["Date"] = pd.to_datetime(f["Date"])
+    f = f.sort_values("Date")
+    out = {}
+    for tk, c in closes.items():
+        c = c.dropna().sort_index()
+        qty = 0.0
+        for r in f.itertuples(index=False):
+            i = c.index.searchsorted(r.Date)
+            if i >= len(c):
+                continue
+            px, k = float(c.iloc[i]), fx_on(fx, r.Date)
+            usd = float(r.Amount) / k
+            if r.Kind == "입금":
+                qty += usd * (1 - fee) / px
+            else:
+                qty = max(0.0, qty - usd / (px * (1 - fee)))
+        out[tk] = qty * float(c.iloc[-1]) * fx_now
+    return out

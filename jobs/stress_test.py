@@ -1,0 +1,163 @@
+"""스트레스 테스트 · 비교 상대 (원자료: 야후 ^SOX·SOXL·SOXX·QQQ 일봉, FRED 3개월 국채금리, 서울외국환중개 기준환율).
+
+결과는 valhalla_portfolio_settings 'stress_test' 에 저장 → 연구실 페이지에 표시."""
+from __future__ import annotations
+
+import datetime as dt
+import io
+import json
+import os
+import sys
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import yfinance as yf
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import valhalla_core as core  # noqa: E402
+
+CRISES = {"닷컴 붕괴 (2000-03)": "2000-03-10", "금융위기 (2007-10)": "2007-10-31", "리먼 (2008-09)": "2008-09-02",
+          "코로나 (2020-02)": "2020-02-19", "2022 반도체 하락 (2021-12)": "2021-12-27", "2024 여름 고점 (2024-07)": "2024-07-10",
+          "2026 6월 고점": "2026-06-24"}
+
+
+def close(tk: str, adj: bool) -> pd.Series:
+    df = core.clean_ohlcv(yf.download(tk, period="max", interval="1d", auto_adjust=adj, progress=False, threads=False))
+    return df["Close"].dropna()
+
+
+def fred_rate() -> pd.Series:
+    try:
+        raw = urllib.request.urlopen("https://fred.stlouisfed.org/graph/fredgraph.csv?id=DTB3", timeout=30).read().decode()
+        df = pd.read_csv(io.StringIO(raw))
+        df.columns = ["date", "v"]
+        s = pd.to_numeric(df["v"], errors="coerce")
+        return pd.Series(s.values / 100, index=pd.to_datetime(df["date"])).dropna()
+    except Exception as exc:
+        print("FRED 실패:", exc)
+        return pd.Series(dtype=float)
+
+
+def r4(x):
+    if isinstance(x, dict):
+        return {k: r4(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [r4(v) for v in x]
+    if isinstance(x, (float, np.floating)):
+        return None if not np.isfinite(x) else round(float(x), 4)
+    if isinstance(x, (np.integer,)):
+        return int(x)
+    if isinstance(x, (np.bool_,)):
+        return bool(x)
+    return x
+
+
+def main() -> int:
+    from supabase import create_client
+    sb = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_KEY"])
+    sox, soxl, soxx, qqq = close("^SOX", False), close("SOXL", True), close("SOXX", True), close("QQQ", True)
+    rate = fred_rate()
+    print(f"^SOX {sox.index[0].date()}~ {len(sox)}일 · SOXL {soxl.index[0].date()}~ · QQQ {qqq.index[0].date()}~ · 금리 {len(rate)}일")
+    sox = sox[sox.index >= "1999-01-01"]
+    synth = core.synth_leveraged(sox, 3.0, 0.0095, rate if len(rate) else 0.02)
+    soxx1 = core.synth_leveraged(sox, 1.0, 0.0035, 0.0)
+
+    # 1) 합성 검증: 실제 SOXL과 비교 (겹치는 기간)
+    ov = synth.index.intersection(soxl.index)
+    a, b = synth.reindex(ov).pct_change().dropna(), soxl.reindex(ov).pct_change().dropna()
+    yrs = (ov[-1] - ov[0]).days / 365.25
+    val = {"from": str(ov[0].date()), "corr": float(a.corr(b)),
+           "cagr_synth": float((synth.reindex(ov).iloc[-1] / synth.reindex(ov).iloc[0]) ** (1 / yrs) - 1),
+           "cagr_soxl": float((soxl.reindex(ov).iloc[-1] / soxl.reindex(ov).iloc[0]) ** (1 / yrs) - 1)}
+    print("합성 검증", val)
+
+    # 2) 위기 구간 (2년) — 무한매수 40분할 +10%
+    crises = {}
+    for name, d in CRISES.items():
+        seg = synth[synth.index >= d].iloc[:504]
+        if len(seg) < 60:
+            continue
+        r = core.sim_infinite(seg)
+        q = core.sim_dca(qqq[qqq.index >= d].iloc[:504], 24) if qqq.index[0] <= pd.Timestamp(d) else {}
+        crises[name] = {**{k: v for k, v in r.items() if k != "equity"}, "days": len(seg),
+                        "underlying": float(seg.iloc[-1] / seg.iloc[0]), "qqq_dca_final": q.get("final")}
+    print("위기", json.dumps(r4(crises), ensure_ascii=False)[:600])
+
+    # 3) 롤링 2년 — 무한매수 vs 매달 나눠 사기(SOXX·QQQ·3배)
+    synth2k = synth[synth.index >= "2000-01-01"]
+    roll = {"무한매수 SOXL(합성) 40분할 +10%": core.summarize_runs(core.rolling_windows(synth2k, 504, 21)),
+            "매달 나눠 사기 SOXX(합성 1배)": core.summarize_runs(core.rolling_windows(soxx1[soxx1.index >= "2000-01-01"], 504, 21, core.sim_dca, months=24)),
+            "매달 나눠 사기 QQQ": core.summarize_runs(core.rolling_windows(qqq[qqq.index >= "2000-01-01"], 504, 21, core.sim_dca, months=24)),
+            "매달 나눠 사기 SOXL(합성 3배)": core.summarize_runs(core.rolling_windows(synth2k, 504, 21, core.sim_dca, months=24))}
+    print("롤링", json.dumps(r4(roll), ensure_ascii=False)[:800])
+
+    # 4) 구간별 파라미터 (걸어가기 검증): 앞 구간 1등을 다음 구간에 썼다면
+    eras = [("2000-2009", "2000-01-01", "2009-12-31"), ("2010-2019", "2010-01-01", "2019-12-31"), ("2020-", "2020-01-01", "2100-01-01")]
+    grid = [(sp, tg) for sp in (20, 40, 60) for tg in (0.05, 0.10, 0.15)]
+    era_tbl = []
+    best_prev = None
+    for name, s0, s1 in eras:
+        seg = synth[(synth.index >= s0) & (synth.index <= s1)]
+        res = {}
+        for sp, tg in grid:
+            df = core.rolling_windows(seg, 504, 42, splits=sp, target=tg)
+            res[(sp, tg)] = float(df["final"].median()) if len(df) else np.nan
+        best = max(res, key=lambda k: res[k] if np.isfinite(res[k]) else -9)
+        era_tbl.append({"구간": name, "40분할+10%": res[(40, 0.10)], "구간 1등": f"{best[0]}분할 +{best[1]*100:.0f}%",
+                        "1등 값": res[best], "앞 구간 1등을 썼다면": res.get(best_prev) if best_prev else None,
+                        "40/10 순위": int(sorted(res.values(), reverse=True).index(res[(40, 0.10)]) + 1)})
+        best_prev = best
+    print("구간", era_tbl)
+
+    # 5) 블록 부트스트랩 몬테카를로 (2년 · 1000개)
+    bs = core.block_bootstrap(sox[sox.index >= "2000-01-01"].pct_change(), 1000, 504, 20)
+    rmean = float(rate[rate.index >= "2000-01-01"].mean()) if len(rate) else 0.02
+    runs = []
+    for path in bs:
+        lr = np.clip(3 * path - 0.0095 / 252 - 2 * rmean / 252, -0.99, None)
+        px = pd.Series(np.cumprod(1 + lr))
+        r = core.sim_infinite(px)
+        runs.append({k: v for k, v in r.items() if k != "equity"})
+    boot = core.summarize_runs(pd.DataFrame(runs))
+    print("부트스트랩", boot)
+
+    # 6) 내 실제 입출금으로 QQQ·SOXX를 샀다면 (원)
+    bench = {}
+    try:
+        st = core._rows(sb.table(core.PORTFOLIO_SETTINGS).select("*").eq("key", core.CASHFLOW_KEY).execute())
+        store = st[0]["value"] if st else {}
+        flows = pd.DataFrame(store.get("rows") or [], columns=core.CASHFLOW_COLS)
+        fxr = core._rows(sb.table(core.FX_STD_TABLE).select("day,usdkrw").order("day").limit(5000).execute())
+        fx = pd.Series([float(x["usdkrw"]) for x in fxr], index=pd.to_datetime([x["day"] for x in fxr]))
+        fx_now = float(fx.iloc[-1])
+        bench = core.cashflow_benchmark(flows, {"QQQ": qqq, "SOXX": soxx, "SOXL": soxl}, fx, fx_now)
+        j = pd.DataFrame(core.sb_fetch_all(sb, "trade_journal"))
+        j["Qty"] = j["Qty"].astype(float)
+        j["Price"] = j["Price"].astype(float)
+        pos = core.positions_by_account(j)
+        pos = pos[pos["Qty"] > 1e-9]
+        last = {"SOXL": float(soxl.iloc[-1])}
+        stock = float(sum(q * last.get(t, np.nan) for t, q in zip(pos["Ticker"], pos["Qty"]) if t in last)) * fx_now
+        cash = sum(float(b.get("krw", 0)) + float(b.get("usd", 0)) * fx_now for b in (store.get("balances") or {}).values())
+        net = float(flows.loc[flows["Kind"] == "입금", "Amount"].sum() - flows.loc[flows["Kind"] == "출금", "Amount"].sum())
+        bench = {"실제 키움 (무한매수)": stock + cash, **{f"같은 돈으로 {k} 매수·보유": v for k, v in bench.items()},
+                 "_net_principal": net, "_fx": fx_now, "_asof": str(soxl.index[-1].date())}
+        print("비교 상대", bench)
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        bench = {"_error": str(exc)}
+
+    result = r4({"run_at": dt.datetime.utcnow().isoformat(timespec="minutes") + "Z", "validation": val, "crises": crises,
+                 "rolling": roll, "eras": era_tbl, "bootstrap": boot, "benchmark": bench,
+                 "assumptions": {"lev": 3, "expense": 0.0095, "borrow": "FRED DTB3 × 2", "fee": 0.0025, "window_days": 504,
+                                 "rule": "40분할·매일 종가 매수·평단+10% 전량 익절·분할 소진 시 보유", "ruin": "자금 20% 이하"}})
+    sb.table(core.PORTFOLIO_SETTINGS).upsert({"key": core.STRESS_KEY, "value": result}).execute()
+    print("저장 완료")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
