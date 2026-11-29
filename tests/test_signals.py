@@ -756,3 +756,13 @@ def test_principle_history_and_trend_log():
     assert g["paper_krw"] > g["cash_krw"] and g["holding"]
     rr = core.regime_returns(close, pd.Series(True, index=close.index))
     assert rr["avg_on"] > 0
+
+
+def test_sim_plan_mix_variants_deposit_four():
+    idx = pd.bdate_range("2018-01-01", periods=400)
+    up = pd.Series(np.r_[np.linspace(100, 60, 200), np.linspace(60, 160, 200)], index=idx)
+    on = core.trend_signal(up)
+    s = core.synth_leveraged(up)
+    for p in ("J", "K"):
+        r = core.sim_plan(s, up, p, on)
+        assert r["deposited"] == 4.0 and r["final"] > 0

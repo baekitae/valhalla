@@ -5111,11 +5111,14 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
     sp = 40 if plan == "A" else splits
     accts = [_PlanAcct(1.0, sp)]
     deposited, pool, wins, peak_n, new_in, hold_q = 1.0, 0.0, 0, 1, 0, 0.0
-    acc_cash, acc_q = (3.0, 0.0) if plan == "I" else (0.0, 0.0)
+    acc_cash, acc_q = (3.0, 0.0) if plan == "I" else ((1.0, 0.0) if plan in ("J", "K") else (0.0, 0.0))
+    h_cash, i_share = (1.0, 0.0) if plan in ("J", "K") else (0.0, 0.0)
     if plan == "I":
         deposited += 3.0
+    if plan in ("J", "K"):
+        deposited += 2.0
     q_eq = np.zeros(len(idx))
-    if plan in ("D", "G", "H"):
+    if plan in ("D", "G", "H", "J", "K"):
         q_eq = _dca_equity(bp, months, fee)
         deposited += 1.0
     extra: list = []
@@ -5131,6 +5134,23 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
             if q0 > 0 and accts[0].qty == 0 and wins % 2 == 0 and len(extra) < 7:
                 extra.append(_PlanAcct(1.0, sp))
                 deposited += 1.0
+        elif plan in ("J", "K"):                      # 혼합: 대기금 2 → H 몫 1 + I 몫 1
+            if onv[i] and hold_q == 0 and h_cash > 1e-9:          # H 몫: 켜지면 한 번에
+                hold_q, h_cash = h_cash * (1 - fee) / px, 0.0
+            if onv[i] and plan == "J" and acc_q > 0:               # J: 켜지면 I 몫 주식을 H 쪽으로 합침
+                hold_q += acc_q
+                i_share += acc_q
+                acc_q = 0.0
+            if not onv[i] and hold_q > 0:                          # 꺼지면 H 쪽 전부 매도 → 몫대로 나눠 현금
+                proceeds = hold_q * px * (1 - fee)
+                frac_i = i_share / hold_q if hold_q > 0 else 0.0
+                acc_cash += proceeds * frac_i
+                h_cash += proceeds * (1 - frac_i)
+                hold_q, i_share = 0.0, 0.0
+            if not onv[i] and acc_cash > 1e-9:                     # I 몫: 꺼짐일 때 하루 1/50씩 사 모으기
+                spend = min(acc_cash, 1.0 / 50)
+                acc_q += spend * (1 - fee) / px
+                acc_cash -= spend
         elif plan == "I":                             # 꺼짐일 때만 매일 조금씩 SOXL 사 모으기(팔지 않음), 예산 3
             if not onv[i] and acc_cash > 1e-9:
                 spend = min(acc_cash, 3.0 / 150)
@@ -5160,7 +5180,7 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
                     pool += a.close(px, fee)
                 extra = []
         peak_n = max(peak_n, 1 + len(extra) + (extra_max if hold_q > 0 else 0))
-        eq[i] = sum(a.value(px) for a in accts + extra) + pool + q_eq[i] + hold_q * px + acc_cash + acc_q * px
+        eq[i] = sum(a.value(px) for a in accts + extra) + pool + q_eq[i] + hold_q * px + acc_cash + acc_q * px + h_cash
         dep[i] = deposited
     net = eq - dep
     ratio = eq / dep
