@@ -156,6 +156,65 @@ def main() -> int:
                                  "rule": "40분할·매일 종가 매수·평단+10% 전량 익절·분할 소진 시 보유", "ruin": "자금 20% 이하"}})
     sb.table(core.PORTFOLIO_SETTINGS).upsert({"key": core.STRESS_KEY, "value": result}, on_conflict="key").execute()
     print("저장 완료")
+
+    # === 2027 계획 시뮬레이션 ===
+    def summ(df, extra=None):
+        out = core.summarize_runs(df)
+        if extra and len(df):
+            for k, f in extra.items():
+                out[k] = f(df)
+        return out
+
+    crisis_keys = ["닷컴 붕괴 (2000-03)", "리먼 (2008-09)", "2022 반도체 하락 (2021-12)", "2026 6월 고점"]
+    # ① 계좌 운용: 고정 · 복리 · 추격(익절 2번마다 새 돈으로 계좌 추가)
+    sizing = {}
+    for mode, label in (("fixed", "계좌 1개 고정 · 이익은 빼 둠"), ("compound", "계좌 1개 · 이익까지 굴림"),
+                        ("chase", "익절 2번마다 새 돈으로 계좌 추가 (2026 방식)")):
+        df = core.rolling_windows(synth2k, 504, 21, core.sim_sizing, mode=mode)
+        cr = {}
+        for name in crisis_keys:
+            seg = synth[synth.index >= CRISES[name]].iloc[:504]
+            r = core.sim_sizing(seg, mode)
+            cr[name] = {"final": r["final"], "worst_loss_units": r["worst_loss_units"], "deposited": r["deposited"], "ruin": r["ruin"]}
+        sizing[label] = {**summ(df, {"median_deposited": lambda d: float(d["deposited"].median()),
+                                     "worst_loss_units": lambda d: float(d["worst_loss_units"].min()),
+                                     "median_worst_loss_units": lambda d: float(d["worst_loss_units"].median())}), "crises": cr}
+    print("① 계좌", json.dumps(r4(sizing), ensure_ascii=False)[:600])
+
+    # ② 분할 수 (목표 +10%)
+    splits = {}
+    for sp in (20, 40, 60, 80):
+        df = core.rolling_windows(synth2k, 504, 21, splits=sp)
+        bt = []
+        for path in bs[:500]:
+            lr = np.clip(3 * path - 0.0095 / 252 - 2 * rmean / 252, -0.99, None)
+            rr = core.sim_infinite(pd.Series(np.cumprod(1 + lr)), splits=sp)
+            bt.append({k: v for k, v in rr.items() if k != "equity"})
+        bt = pd.DataFrame(bt)
+        cr = {name: core.sim_infinite(synth[synth.index >= CRISES[name]].iloc[:504], splits=sp) for name in crisis_keys}
+        splits[f"{sp}분할 (하루 ≈{10_000_000 // sp // 10000}만 원)"] = {
+            **summ(df, {"cycles_per_year": lambda d: float(d["cycles"].mean() / 2)}),
+            "boot_ruin": float(bt["ruin"].mean()), "boot_loss": float((bt["final"] < 1).mean()), "boot_median": float(bt["final"].median()),
+            "crises": {k: {"final": v["final"], "ruin": v["ruin"]} for k, v in cr.items()}}
+    print("② 분할", json.dumps(r4(splits), ensure_ascii=False)[:600])
+
+    # ③ 새 돈 나누기: 무한매수 SOXL 비중 × 1배 상품(QQQ·SOXX) 매달 나눠 사기
+    mix = {}
+    for base_name, base in (("QQQ", qqq[qqq.index >= "2000-01-01"]), ("SOXX", soxx1[soxx1.index >= "2000-01-01"])):
+        for w in (1.0, 0.7, 0.5, 0.3, 0.0):
+            df = core.rolling_pair(synth2k, base, core.sim_mix, 504, 21, w_lev=w)
+            cr = {}
+            for name in crisis_keys:
+                d0 = CRISES[name]
+                a = synth[synth.index >= d0].iloc[:504]
+                r = core.sim_mix(a, base[base.index >= d0].reindex(a.index).ffill(), w)
+                cr[name] = {"final": r.get("final"), "ruin": r.get("ruin")}
+            mix[f"무한매수 {w * 100:.0f}% + {base_name} {100 - w * 100:.0f}%"] = {**summ(df), "base": base_name, "w": w, "crises": cr}
+    print("③ 섞기", json.dumps(r4(mix), ensure_ascii=False)[:600])
+    plans = r4({"run_at": result["run_at"], "sizing": sizing, "splits": splits, "mix": mix,
+                "notes": {"unit": "계좌 1개 = 1,000만 원 = 1", "window": "2년(504거래일) 롤링, 2000~", "target": "+10% 전량 익절"}})
+    sb.table(core.PORTFOLIO_SETTINGS).upsert({"key": core.STRESS_PLANS_KEY, "value": plans}, on_conflict="key").execute()
+    print("계획 시뮬레이션 저장 완료")
     return 0
 
 

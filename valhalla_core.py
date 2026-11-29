@@ -4889,3 +4889,93 @@ def cashflow_benchmark(flows: pd.DataFrame, closes: dict, fx: pd.Series, fx_now:
                 qty = max(0.0, qty - usd / (px * (1 - fee)))
         out[tk] = qty * float(c.iloc[-1]) * fx_now
     return out
+
+
+# ==========================================================================
+# 34. 2027 계획 시뮬레이션: ① 계좌 늘리기(추격) vs 고정 ② 분할 수 ③ 1배 상품 섞기
+# ==========================================================================
+STRESS_PLANS_KEY = "stress_plans"
+
+
+def sim_sizing(price: pd.Series, mode: str = "fixed", splits: int = 40, target: float = 0.10, fee: float = 0.0025,
+               add_after: int = 2, max_accounts: int = 8) -> dict:
+    """계좌 운용 방식별 결과 (모두 '넣은 돈 대비'로 평가).
+    fixed  = 계좌 1개, 사이클마다 처음 금액(1)만 다시 굴리고 이익은 빼 둠(안전 현금).
+    compound = 계좌 1개, 이익까지 다시 굴림.
+    chase  = 익절 사이클 add_after 번마다 새 돈 1을 넣어 계좌를 하나 더 엶(최대 max_accounts) — 2026년 방식."""
+    p = price.dropna().values.astype(float)
+    if len(p) < 2:
+        return {}
+    accounts = 1
+    deposited, safe = 1.0, 0.0
+    cash, qty, cost, buys = 1.0, 0.0, 0.0, 0
+    unit = 1.0 / splits
+    wins = 0
+    eq, dep = np.empty(len(p)), np.empty(len(p))
+    for i, px in enumerate(p):
+        if qty > 0 and px >= cost / qty * (1 + target):
+            cash += qty * px * (1 - fee)
+            qty = cost = 0.0
+            buys = 0
+            wins += 1
+            if mode == "fixed":
+                extra = cash - accounts * 1.0
+                if extra > 0:
+                    safe += extra
+                    cash -= extra
+            elif mode == "chase" and wins % add_after == 0 and accounts < max_accounts:
+                accounts += 1
+                deposited += 1.0
+                cash += 1.0
+            unit = cash / splits
+        elif buys < splits and cash > 1e-12:
+            spend = min(unit, cash)
+            qty += spend * (1 - fee) / px
+            cost += spend
+            cash -= spend
+            buys += 1
+        eq[i] = cash + qty * px + safe
+        dep[i] = deposited
+    ratio = eq / dep
+    loss_krw_units = float(np.min(eq - dep))
+    return {"final": float(ratio[-1]), "mdd": float((eq / np.maximum.accumulate(eq) - 1).min()), "min": float(ratio.min()),
+            "ruin": bool(ratio.min() <= 0.2), "deposited": float(deposited), "worst_loss_units": loss_krw_units,
+            "accounts": accounts}
+
+
+def sim_mix(lev_price: pd.Series, base_price: pd.Series, w_lev: float, months: int = 24, splits: int = 40,
+            target: float = 0.10, fee: float = 0.0025) -> dict:
+    """새 돈 1을 무한매수(SOXL) w_lev, 1배 상품 매달 나눠 사기 1−w_lev 로 나눴을 때 합친 결과."""
+    idx = lev_price.dropna().index.intersection(base_price.dropna().index)
+    if len(idx) < 30:
+        return {}
+    a = sim_infinite(lev_price.reindex(idx), splits=splits, target=target, fee=fee)["equity"] if w_lev > 0 else np.zeros(len(idx))
+    b = _dca_equity(base_price.reindex(idx), months, fee) if w_lev < 1 else np.zeros(len(idx))
+    eq = w_lev * a + (1 - w_lev) * b
+    return {"final": float(eq[-1]), "mdd": float((eq / np.maximum.accumulate(eq) - 1).min()), "min": float(eq.min()),
+            "ruin": bool(eq.min() <= 0.2)}
+
+
+def _dca_equity(price: pd.Series, months: int, fee: float) -> np.ndarray:
+    p = price.dropna()
+    firsts = set(p.groupby([p.index.year, p.index.month]).head(1).index[:months])
+    cash, qty, unit = 1.0, 0.0, 1.0 / max(min(months, len(firsts)), 1)
+    out = []
+    for d, px in p.items():
+        if d in firsts and cash > 1e-12:
+            spend = min(unit, cash)
+            qty += spend * (1 - fee) / px
+            cash -= spend
+        out.append(cash + qty * px)
+    return np.array(out)
+
+
+def rolling_pair(a: pd.Series, b: pd.Series, fn, window: int = 504, step: int = 21, **kw) -> pd.DataFrame:
+    idx = a.dropna().index.intersection(b.dropna().index)
+    a, b = a.reindex(idx), b.reindex(idx)
+    rows = []
+    for s in range(0, len(idx) - window, step):
+        r = fn(a.iloc[s:s + window], b.iloc[s:s + window], **kw)
+        if r:
+            rows.append({"start": idx[s], **r})
+    return pd.DataFrame(rows)
