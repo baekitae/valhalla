@@ -4151,7 +4151,7 @@ def render_stress_plans(sp: dict) -> None:
             st.caption("최종 비교 결과가 아직 없어요.")
         else:
             rows = []
-            for k, x in cb.items():
+            for k, x in sorted(cb.items()):
                 rr = x.get("real_2025") or {}
                 rows.append({"방식": k, "손실로 끝난 비율": share(x.get("loss_share")), "중간 결과": pct(x.get("median_final", 1) - 1),
                              "나쁜 5%": pct(x.get("p5_final", 1) - 1), "전멸(롤링)": share(x.get("ruin_share")),
