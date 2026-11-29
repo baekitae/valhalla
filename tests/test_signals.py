@@ -674,3 +674,16 @@ def test_principle_monthly_flags_account_increase():
     pm = core.principle_monthly(amt, 250_000, 300_000).set_index("월")
     assert pm.loc["2026-02", "계좌 변화"] == 1 and pm.loc["2026-02", "준수율(%)"] == 50.0
     assert "계좌 1→2" in pm.loc["2026-02", "경고"]
+
+
+def test_reconcile_tax_matches_fifo_lot():
+    j = pd.DataFrame([
+        {"Date": "2026-03-05", "Time": "08:00:00", "Account": "1682", "Ticker": "SOXL", "Action": "Buy", "Qty": 2, "Price": 53.42, "Format": "3row"},
+        {"Date": "2026-04-10", "Time": "08:00:00", "Account": "1682", "Ticker": "SOXL", "Action": "Sell", "Qty": 2, "Price": 66.22, "Format": "3row"},
+    ])
+    kw = pd.DataFrame([{"Account": "1682", "Ticker": "SOXL", "Qty": 2.0, "SellDate": "2026-04-10", "SellPrice": 66.22, "SellKRW": 196156,
+                        "BuyDate": "2026-03-05", "BuyPrice": 53.42, "BuyKRW": 157994, "Fee": 888, "Gain": 37274,
+                        "SellFX": 1481.10, "BuyFX": 1478.80}])
+    fx = pd.Series([1478.80, 1481.10], index=pd.to_datetime(["2026-03-05", "2026-04-10"]))
+    r = core.reconcile_tax(kw, j, fx)
+    assert r["lot_ok"] == 1 and r["fx_ok"] == 1 and abs(r["gain_v"] - r["gain_kw"]) < 10

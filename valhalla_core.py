@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.30-1"
+CORE_VERSION = "2026.11.30-2"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -4594,3 +4594,91 @@ def principle_monthly(amounts: pd.DataFrame, target: float, hard: float) -> pd.D
                      "하루 합계 평균(원)": round(g.groupby("Date")["krw"].sum().mean()), "경고": " · ".join(warn)})
         prev = acc
     return pd.DataFrame(rows, columns=cols).sort_values("월", ascending=False).reset_index(drop=True)
+
+
+# ==========================================================================
+# 30. 원장 대조: 키움 '해외주식 양도소득' CSV ↔ 발할라 선입선출 로트·기준환율
+# ==========================================================================
+KIWOOM_TAX_COLS = ["국가명", "종목명", "종목코드", "매도수량", "매도일", "매도단가", "매도금액", "매수일", "매수단가", "매수금액",
+                   "필요경비", "양도소득금액", "매도일환율", "매수일환율"]
+ISIN_TICKER = {"US25459W4583": "SOXL", "US0636793855": "FNGU"}
+
+
+def parse_kiwoom_tax_csv(file_bytes: bytes, account: str) -> pd.DataFrame:
+    """키움 해외주식 양도소득 내역 CSV(cp949, 1줄 Version + 머리글) → 로트별 표."""
+    raw = None
+    for enc in ENCODINGS:
+        try:
+            raw = file_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if raw is None:
+        return pd.DataFrame()
+    import csv as _csv
+    rows = list(_csv.reader(io.StringIO(raw)))
+    start = next((i for i, r in enumerate(rows) if r and r[0].strip() == "국가명"), None)
+    if start is None:
+        return pd.DataFrame()
+    out = []
+    for r in rows[start + 1:]:
+        if len(r) < 14 or not r[4].strip():
+            continue
+        try:
+            n = lambda x: float(str(x).replace(",", "").strip() or 0)
+            out.append({"Account": str(account), "Ticker": ISIN_TICKER.get(r[2].strip(), r[2].strip()), "Qty": n(r[3]),
+                        "SellDate": normalize_date(r[4]), "SellPrice": n(r[5]), "SellKRW": n(r[6]),
+                        "BuyDate": normalize_date(r[7]), "BuyPrice": n(r[8]), "BuyKRW": n(r[9]), "Fee": n(r[10]),
+                        "Gain": n(r[11]), "SellFX": n(r[12]), "BuyFX": n(r[13])})
+        except ValueError:
+            continue
+    return pd.DataFrame(out)
+
+
+def fifo_matches(journal: pd.DataFrame) -> pd.DataFrame:
+    """매매 일지로 만든 선입선출 로트 짝: [Account, Ticker, SellDate, SellPrice, BuyDate, BuyPrice, Qty]."""
+    out = []
+    if journal is None or journal.empty:
+        return pd.DataFrame(columns=["Account", "Ticker", "SellDate", "SellPrice", "BuyDate", "BuyPrice", "Qty"])
+    for (acc, tk), g in journal.groupby(["Account", "Ticker"]):
+        lots = []
+        for r in sort_trades(g).itertuples(index=False):
+            q, p = float(r.Qty), float(r.Price)
+            if r.Action == "Buy":
+                lots.append([q, str(r.Date)[:10], p])
+            elif r.Action == "Sell":
+                need = q
+                while need > 1e-9 and lots:
+                    take = min(need, lots[0][0])
+                    lots[0][0] -= take
+                    need -= take
+                    out.append({"Account": str(acc), "Ticker": tk, "SellDate": str(r.Date)[:10], "SellPrice": round(p, 3),
+                                "BuyDate": lots[0][1], "BuyPrice": round(lots[0][2], 3), "Qty": take})
+                    if lots[0][0] <= 1e-9:
+                        lots.pop(0)
+    return pd.DataFrame(out)
+
+
+def reconcile_tax(kw: pd.DataFrame, journal: pd.DataFrame, fx: pd.Series, fee_rate: float = 0.0025) -> dict:
+    """키움 로트 줄마다: 발할라 선입선출 로트에 있는지(날짜·단가·수량) · 기준환율이 같은지 · 손익 차이."""
+    if kw is None or kw.empty:
+        return {"rows": pd.DataFrame(), "lots": 0, "lot_ok": 0, "fx_ok": 0, "fx_n": 0, "gain_kw": 0.0, "gain_v": 0.0}
+    k = kw.copy()
+    k["SellPrice"] = k["SellPrice"].round(3)
+    k["BuyPrice"] = k["BuyPrice"].round(3)
+    keys = ["Account", "Ticker", "SellDate", "SellPrice", "BuyDate", "BuyPrice"]
+    kg = k.groupby(keys, as_index=False).agg(Qty=("Qty", "sum"), Gain=("Gain", "sum"), SellFX=("SellFX", "first"),
+                                             BuyFX=("BuyFX", "first"))
+    mg = fifo_matches(journal).groupby(keys, as_index=False)["Qty"].sum().rename(columns={"Qty": "발할라 수량"})
+    m = kg.merge(mg, on=keys, how="left")
+    fxs = fx.dropna().sort_index() if fx is not None else pd.Series(dtype=float)
+    m["기준환율(매도)"] = [fx_on(fxs, d) for d in m["SellDate"]]
+    m["기준환율(매수)"] = [fx_on(fxs, d) for d in m["BuyDate"]]
+    m["로트"] = np.where(m["발할라 수량"].isna(), "❌ 없음",
+                       np.where((m["발할라 수량"] - m["Qty"]).abs() < 1e-6, "✅", "⚠️ 수량 다름"))
+    m["환율"] = np.where((m["기준환율(매도)"] - m["SellFX"]).abs().lt(0.01) & (m["기준환율(매수)"] - m["BuyFX"]).abs().lt(0.01), "✅", "❌")
+    s, b = m["Qty"] * m["SellPrice"] * m["기준환율(매도)"], m["Qty"] * m["BuyPrice"] * m["기준환율(매수)"]
+    m["발할라 손익"] = (s - b - fee_rate * (s + b)).round(0)
+    m["차이(원)"] = (m["발할라 손익"] - m["Gain"]).round(0)
+    return {"rows": m, "lots": len(m), "lot_ok": int((m["로트"] == "✅").sum()), "fx_ok": int((m["환율"] == "✅").sum()),
+            "fx_n": len(m), "gain_kw": float(m["Gain"].sum()), "gain_v": float(m["발할라 손익"].sum())}

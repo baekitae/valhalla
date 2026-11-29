@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.30-1"
+REQUIRED_CORE_VERSION = "2026.11.30-2"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -1687,6 +1687,37 @@ def render_tax_check(plan: dict, journal: pd.DataFrame, year: int) -> None:
                 save_settings(core.SETTINGS_KEY_PLAN, {**plan, core.SCENARIO_KEY: sc})
                 flash("12월 손절액을 검증값으로 바꿨어요.")
                 st.rerun()
+        st.markdown("**원장 대조 · 키움 '해외주식 양도소득' 파일과 줄 단위 비교**")
+        kstore = load_settings("kiwoom_tax_rows", backend())
+        up = st.file_uploader("키움 양도소득 내역 CSV (계좌별, 파일명에 계좌 4자리)", type=["csv"], accept_multiple_files=True,
+                              key="ktax_files")
+        if up and st.button("대조하기·저장", key="ktax_save") and backend() == "supabase":
+            import re as _re
+            frames = []
+            for f in up:
+                mm = _re.findall(r"(\d{4})", f.name)
+                frames.append(core.parse_kiwoom_tax_csv(f.getvalue(), mm[-1] if mm else "?"))
+            new = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+            old = pd.DataFrame(kstore.get("rows") or [])
+            allk = pd.concat([old, new], ignore_index=True).drop_duplicates() if not old.empty else new
+            save_settings("kiwoom_tax_rows", {"rows": allk.to_dict("records")})
+            flash(f"키움 양도소득 {len(new)}줄을 저장했어요.")
+            st.rerun()
+        krows = pd.DataFrame(kstore.get("rows") or [])
+        if krows.empty:
+            st.caption("키움 앱 → 해외주식 → 양도소득세(양도소득 내역) 화면을 계좌별 CSV로 내려받아 올리면, 로트·환율·손익을 줄마다 맞춰 봐요.")
+        else:
+            rc = core.reconcile_tax(krows, journal, std, core.TAX_FEE_RATE)
+            c = st.columns(3)
+            c[0].metric("로트 일치", f"{rc['lot_ok']}/{rc['lots']}", border=True)
+            c[1].metric("기준환율 일치", f"{rc['fx_ok']}/{rc['fx_n']}", border=True)
+            c[2].metric("손익 차이 (대조한 줄 합)", f"{rc['gain_v'] - rc['gain_kw']:+,.0f}원",
+                        f"키움 {rc['gain_kw']:,.0f} · 발할라 {rc['gain_v']:,.0f}", delta_color="off", delta_arrow="off", border=True)
+            bad = rc["rows"][(rc["rows"]["로트"] != "✅") | (rc["rows"]["환율"] != "✅")]
+            if len(bad):
+                st.dataframe(bad, hide_index=True, width="stretch")
+                st.caption("⚠️ 수량 다름이 파일 마지막 줄뿐이면 키움 내보내기가 30줄에서 잘린 거예요(나머지는 다음 쪽).")
+            st.caption(f"대조한 키움 줄 {len(krows)}개 · 손익 차이는 수수료를 0.25%로 가정해서 생긴 몇백 원 수준이면 정상이에요.")
         st.caption("✅ 외부 확인: ① 키움 앱 '해외주식 양도소득세 조회'(2026)의 실현손익이 '선입선출' 줄과 맞는지, "
                    "② 서울외국환중개 기준환율 화면의 결제일 환율, ③ 2027년 5월 홈택스 신고 결과. "
                    "⚠️ 추정: 일지 날짜를 결제일로 봤어요(키움 거래내역 '거래일자' = 국내 결제일). 키움 화면의 결제일로 확인하세요.")
