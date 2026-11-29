@@ -708,3 +708,13 @@ def test_sim_infinite_takes_profit_and_dca():
     assert r["cycles"] == 1 and r["final"] > 1
     d = core.sim_dca(px, 1, fee=0.0)
     assert abs(d["final"] - 1.10) < 1e-9
+
+
+def test_sim_sizing_modes_and_mix():
+    px = pd.Series([100, 95, 90, 99, 105, 110, 100, 95, 105, 116], index=pd.bdate_range("2026-01-01", periods=10), dtype=float)
+    f = core.sim_sizing(px, "fixed", splits=4, fee=0.0)
+    c = core.sim_sizing(px, "chase", splits=4, fee=0.0, add_after=1)
+    assert f["deposited"] == 1 and c["deposited"] > 1
+    long = pd.Series(np.linspace(100, 130, 40), index=pd.bdate_range("2026-01-01", periods=40))
+    m = core.sim_mix(long, long, 0.5, months=1, splits=4, fee=0.0)
+    assert m["final"] > 1

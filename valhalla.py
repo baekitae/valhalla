@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.30-4"
+REQUIRED_CORE_VERSION = "2026.11.30-5"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -4134,11 +4134,56 @@ def render_stress(st_: dict) -> None:
                    "AI 요원은 이 시험에 아직 넣지 않았어요(요원은 실제 SOXL 데이터로만 학습돼 합성 구간 적용이 추정이 돼요).")
 
 
+def render_stress_plans(sp: dict) -> None:
+    """2027 계획 시뮬레이션 3가지."""
+    section("2027 계획 시뮬레이션", "같은 합성 데이터(2000~)로 ① 계좌를 늘리는 방식 ② 분할 수 ③ 1배 상품 섞기를 비교했어요. "
+            "계좌 1개 = 1,000만 원 = 1로 계산해요.")
+    if not sp:
+        st.caption("아직 결과가 없어요. GitHub Actions '스트레스 테스트 · 비교 상대'를 돌리면 채워져요.")
+        return
+    pct = lambda x: "—" if x is None else f"{x * 100:+.0f}%"
+    share = lambda x: "—" if x is None else f"{x * 100:.0f}%"
+    won = lambda u: "—" if u is None else f"{u * 1000:,.0f}만"
+    tabs = st.tabs(["① 계좌 늘리기 vs 고정", "② 분할 수", "③ 1배 상품 섞기"])
+    with tabs[0]:
+        rows = []
+        for k, x in (sp.get("sizing") or {}).items():
+            cr = x.get("crises") or {}
+            rows.append({"방식": k, "손실로 끝난 비율": share(x.get("loss_share")), "넣은 돈 대비 중간": pct(x.get("median_final", 1) - 1),
+                         "나쁜 5%": pct(x.get("p5_final", 1) - 1), "전멸 비율": share(x.get("ruin_share")),
+                         "평균 넣은 돈": won(x.get("median_deposited")), "최악 손실액": won(x.get("worst_loss_units")),
+                         **{f"{n} 손실액": won(v.get("worst_loss_units")) for n, v in cr.items()}})
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        st.caption("'최악 손실액' = 2년 동안 (평가액 − 넣은 돈)이 가장 나빴던 금액. 추격 방식은 수익률이 비슷해 보여도 돈을 더 넣은 뒤에 빠져서 손실 '금액'이 커져요.")
+    with tabs[1]:
+        rows = []
+        for k, x in (sp.get("splits") or {}).items():
+            rows.append({"분할": k, "손실로 끝난 비율": share(x.get("loss_share")), "중간": pct(x.get("median_final", 1) - 1),
+                         "나쁜 5%": pct(x.get("p5_final", 1) - 1), "전멸(롤링)": share(x.get("ruin_share")),
+                         "전멸(몬테카를로)": share(x.get("boot_ruin")), "최대 낙폭 중간": pct(x.get("median_mdd")),
+                         "1년 익절 횟수": f"{x.get('cycles_per_year', 0):.1f}",
+                         **{f"{n}": ("💀 " if v.get("ruin") else "") + pct(v.get("final", 1) - 1) for n, v in (x.get("crises") or {}).items()}})
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        st.caption("분할이 많을수록 하루 매수가 작아져 급락을 더 오래 버티지만, 오를 때 들고 있는 양이 적어 익절이 늦어져요.")
+    with tabs[2]:
+        rows = []
+        for k, x in (sp.get("mix") or {}).items():
+            rows.append({"새 돈 나누기": k, "손실로 끝난 비율": share(x.get("loss_share")), "중간": pct(x.get("median_final", 1) - 1),
+                         "나쁜 5%": pct(x.get("p5_final", 1) - 1), "좋은 5%": pct(x.get("p95_final", 1) - 1),
+                         "전멸": share(x.get("ruin_share")), "최대 낙폭(최악)": pct(x.get("worst_mdd")),
+                         **{f"{n}": ("💀 " if v.get("ruin") else "") + pct((v.get("final") or 1) - 1) for n, v in (x.get("crises") or {}).items()}})
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        st.caption("1배 상품은 24개월에 나눠 사서 보유. 무한매수 비중을 줄이면 좋은 경우의 수익은 줄지만 전멸·큰 손실이 빠르게 줄어요.")
+    st.caption(f"실행 {sp.get('run_at', '')} · 과거 합성 데이터 결과라 앞으로를 보장하지 않아요. ✅ 외부 확인: testfol.io 같은 백테스트 도구에서 "
+               "SOXL·QQQ 조합을 같은 기간으로 돌려 비슷한 방향이 나오는지 볼 수 있어요.")
+
+
 def page_research() -> None:
     page_header("RESEARCH", "연구실", "점수별 과거 성적 · 섹터·유형별 비교 · 예측 장부 (매일 볼 필요는 없는 연구용 자료)",
                 [("주봉 기준", ACCENT)])
     try:
         render_stress(load_settings(core.STRESS_KEY, backend()))
+        render_stress_plans(load_settings(core.STRESS_PLANS_KEY, backend()))
     except Exception as exc:
         LOGGER.exception("스트레스 테스트 표시 실패")
         st.warning(f"스트레스 테스트를 그리지 못했어요: {exc}")
