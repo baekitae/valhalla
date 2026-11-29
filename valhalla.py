@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.29-6"
+REQUIRED_CORE_VERSION = "2026.11.30-1"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -1234,17 +1234,26 @@ def render_scenario(plan: dict, ins: dict, now: pd.Timestamp, fx: float) -> None
         base = cyc_.rename(columns={"계좌": "Account", "보유 수량": "Qty", "평단($)": "AvgUSD"})[["Account", "Qty", "AvgUSD"]].copy()
         base["Account"] = base["Account"].astype(str)
         try:
-            tc = core.tax_cost_by_account(journal, load_fx_history())
+            tb = tax_basis(journal)
+            if tb is not None:
+                lots = tb[1][tb[1]["Ticker"] == "SOXL"]
+                tc = lots.assign(w=lots["CostKRW"] * lots["Qty"]).groupby("Account", as_index=False)[["w", "Qty"]].sum()
+                tc["CostKRW"] = tc["w"] / tc["Qty"]
+            else:
+                tc = core.tax_cost_by_account(journal, load_fx_history())
             base = base.merge(tc[["Account", "CostKRW"]], on="Account", how="left")
         except Exception as exc:
             LOGGER.warning("세금 기준 원가 실패: %s", exc)
             base["CostKRW"] = np.nan
-        hv = core.harvest_by_account(float(s["loss_krw"]), base, snap["price"], fx)
+        std = load_fx_std(backend())
+        fx_tax = float(std.iloc[-1]) if len(std) else fx
+        hv = core.harvest_by_account(float(s["loss_krw"]), base, snap["price"] * (1 - core.TAX_FEE_RATE), fx_tax,
+                                     prefer_partial=str(plan.get("harvest_partial_account", "2939")))
         if hv["shares"]:
             plan_txt = (f"계좌 **{', '.join(hv['whole'])}** 통째로" if hv["whole"] else "") + \
                        (f"{' + ' if hv['whole'] else ''}**{hv['part'][0]}에서 {hv['part'][1]}주**" if hv["part"] else "")
             st.info(f"**{float(s['loss_krw']):,.0f}원 손절 → {plan_txt} = SOXL {hv['shares']}주 · 들어오는 돈 ≈{hv['cash']:,.0f}원** "
-                    f"(확정 손실 ≈{hv['loss']:,.0f}원, ${snap['price']:.2f}·환율 {fx:,.0f}원, 원가는 매수일 환율 기준). "
+                    f"(확정 손실 ≈{hv['loss']:,.0f}원, ${snap['price']:.2f}·기준환율 {fx_tax:,.0f}원, 원가는 결제일 기준환율·수수료 포함 이동평균). "
                     "손실이 큰 계좌부터 통째로 팔아요. 세금은 모든 계좌를 합쳐 계산하니 결과는 같고 정리만 깔끔해져요.",
                     icon=":material/calculate:")
             if hv["alt"]:
@@ -1327,6 +1336,30 @@ def render_scenario(plan: dict, ins: dict, now: pd.Timestamp, fx: float) -> None
             gr["맞음"] = gr["맞음"].map({True: "✅", False: "❌", None: "대기"})
             st.dataframe(gr.iloc[::-1], hide_index=True, width="stretch")
             st.caption("A=20거래일 뒤 하락, B=±20% 안, C·D=상승이면 맞음. 매일 아침 자동 점검이 판정을 기록해요.")
+        with st.expander("판정 장부 · 장 마감 전 기록 (수정 불가)", expanded=False, icon=":material/lock:"):
+            try:
+                log = pd.DataFrame(core._rows(get_supabase().table(core.VERDICT_TABLE).select("*").order("day").limit(2000).execute())) \
+                    if backend() == "supabase" else pd.DataFrame()
+            except Exception as exc:
+                log = pd.DataFrame()
+                st.caption(f"판정 장부를 불러오지 못했어요: {exc}")
+            if log.empty:
+                st.caption("아직 기록이 없어요. 평일 미국 장 마감 1~2시간 전(한국 새벽 4시 전후)에 자동으로 한 줄씩 쌓여요.")
+            else:
+                vg = core.grade_verdicts(log, soxl["Close"])
+                m = st.columns(3)
+                for i, (k, lab) in enumerate((("시나리오", "시나리오 적중률"), ("다시 사기", "다시 사기 적중률"))):
+                    d = vg[(vg["종류"] == k) & vg["맞음"].notna()]
+                    m[i].metric(lab, f"{d['맞음'].astype(bool).mean() * 100:.0f}%" if len(d) else "채점 전",
+                                f"{len(d)}건 채점" if len(d) else f"{int((vg['종류'] == k).sum())}건 기록", delta_color="off", delta_arrow="off")
+                m[2].metric("기록 수", f"{len(vg)}줄", f"첫 기록 {vg['미국 날짜'].min()}", delta_color="off", delta_arrow="off")
+                vg["맞음"] = vg["맞음"].map({True: "✅", False: "❌"}).fillna("대기")
+                st.dataframe(vg.iloc[::-1], hide_index=True, width="stretch",
+                             column_config={"기록가": st.column_config.NumberColumn(format="$%.2f"),
+                                            "20일 뒤": st.column_config.NumberColumn(format="$%.2f")})
+            st.caption("DB 트리거로 수정·삭제가 막혀 있고 기록 시각은 서버가 찍어요. 채점: A=20거래일 뒤 기록가보다 낮음, "
+                       "B=저점~매물대 띠 아래쪽 안, C=띠 아래쪽 위, D=기록가보다 높음. 다시 사기: '무한매수'면 다음 20거래일 평균가가 "
+                       "기록가 이하일 때 맞음(나눠 사는 게 더 쌌음). ✅ 외부 확인: GitHub Actions '판정 장부' 실행 기록 시각과 Supabase 행.")
 
 
 # ==========================================================================
@@ -1385,8 +1418,13 @@ def page_briefing() -> None:
                     f"{core.player_label(r['id'])} {r['오늘 신호']}" for _, r in fired.iterrows())))
     # 원칙 점검 (최근 2주 매수)
     journal, _ = load_table("trade_journal")
-    amt = core.daily_buy_amounts(journal, fx)
+    std_fx = load_fx_std(backend())
+    amt = core.daily_buy_amounts(journal, std_fx if len(std_fx) else fx)
     recent = amt[pd.to_datetime(amt["Date"]) >= now - pd.Timedelta(days=14)] if not amt.empty else amt
+    pm = core.principle_monthly(amt, plan["buy_target_krw"], plan["buy_max_krw"])
+    if len(pm) and pm.iloc[0]["월"] == now.strftime("%Y-%m") and pm.iloc[0]["계좌 변화"] > 0:
+        tasks.append(("stop", f"이번 달 매수한 계좌가 {pm.iloc[0]['활동 계좌'] - pm.iloc[0]['계좌 변화']}개 → {pm.iloc[0]['활동 계좌']}개로 늘었어요. "
+                              "계좌를 늘리는 건 원금이 1,000만 원 단위로 모였을 때만이에요."))
     if not recent.empty:
         chk = core.check_buy_principle(recent, plan["buy_target_krw"], plan["buy_max_krw"])
         if len(chk["over_hard"]):
@@ -1496,9 +1534,10 @@ def page_principles() -> None:
         st.info(f"오늘 SOXL ${snap['SOXL'][0]:.2f} · 환율 {fx:,.0f}원 → 원칙 안에서 하루 **{q['qty']}주** "
                 f"(약 {q['krw']:,}원, 1주 {q.get('per_share_krw', 0):,}원)", icon=":material/shopping_cart:")
 
-    section("원칙을 지키고 있나요?", "키움 매매 일지로 계좌·날짜별 하루 매수 금액을 점검해요 (현재 환율로 원화 환산한 대략치).")
+    section("원칙을 지키고 있나요?", "키움 매매 일지로 계좌·날짜별 하루 매수 금액을 점검해요 (그날 기준환율로 원화 환산).")
     journal, _ = load_table("trade_journal")
-    amt = core.daily_buy_amounts(journal, fx)
+    std_fx = load_fx_std(backend())
+    amt = core.daily_buy_amounts(journal, std_fx if len(std_fx) else fx)
     if amt.empty:
         st.caption("매매 일지가 비어 있어요.")
     else:
@@ -1555,8 +1594,110 @@ def load_fx_history() -> pd.Series:
     return df["Close"].dropna() if df is not None and not df.empty else pd.Series(dtype=float)
 
 
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def load_fx_std(backend_name: str = "supabase") -> pd.Series:
+    """서울외국환중개 기준환율(세금 기준). 없으면 빈 시리즈."""
+    if backend_name != "supabase":
+        return pd.Series(dtype=float)
+    try:
+        rows = core._rows(get_supabase().table(core.FX_STD_TABLE).select("day,usdkrw").order("day").limit(5000).execute())
+        return pd.Series([float(r["usdkrw"]) for r in rows], index=pd.to_datetime([r["day"] for r in rows])).sort_index()
+    except Exception as exc:
+        LOGGER.warning("기준환율 불러오기 실패: %s", exc)
+        return pd.Series(dtype=float)
+
+
+def tax_basis(journal: pd.DataFrame, method: str = "avg"):
+    """세금 기준 장부 (기준환율·결제일·수수료). 기준환율이 없으면 None."""
+    fx = load_fx_std(backend())
+    if fx.empty or journal is None or journal.empty:
+        return None
+    return core.tax_ledger(journal, fx, method, core.TAX_FEE_RATE)
+
+
+def render_tax_check(plan: dict, journal: pd.DataFrame, year: int) -> None:
+    """세금 검증: 계산 방식별 실현손익과 12월 필요 손절액·계좌별 매도 수량을 나란히."""
+    std = load_fx_std(backend())
+    with st.expander("세금 검증 · 기준환율 · 결제일 · 선입선출 vs 이동평균", expanded=False, icon=":material/fact_check:"):
+        if std.empty or journal is None or journal.empty:
+            st.caption("기준환율(서울외국환중개)이 아직 없어요. GitHub '세금 기준환율 수집' 작업이 평일 낮에 채워요.")
+            return
+        toss = float(plan.get("realized_toss_krw", 0) or 0)
+        ded, rate = core.TAX["deduction_krw"], core.TAX["rate"]
+        old = core.realized_by_year(journal, year, load_fx_history())
+        old_k = float(old["realized_krw"].sum()) if not old.empty else 0.0
+        variants = [("이전 방식 · 야후 종가 · 수수료 없음", None, None),
+                    ("이동평균 · 기준환율 · 수수료 (발할라 기본)", "avg", core.TAX_FEE_RATE),
+                    ("선입선출 · 기준환율 · 수수료 (키움 방식)", "fifo", core.TAX_FEE_RATE),
+                    ("이동평균 · 기준환율 · 수수료 없음 (참고)", "avg", 0.0)]
+        snap = load_snapshot(("SOXL",)).get("SOXL") or (np.nan,)
+        price = float(snap[0])
+        fx_sell = float(std.iloc[-1])
+        rows, plans = [], {}
+        for name, method, fee in variants:
+            if method is None:
+                gain = old_k
+            else:
+                sells, lots = core.tax_ledger(journal, std, method, fee)
+                gain = core.tax_year_summary(sells, year)["gain"]
+                if fee:
+                    plans[method] = lots
+            base = gain + toss
+            need = max(0.0, base - ded)
+            rows.append({"계산 방식": name, "키움 실현(원)": round(gain), "+토스(원)": round(base),
+                         "세금(손절 안 하면)": round(need * rate), "필요 손절액(원)": round(need)})
+        tbl = pd.DataFrame(rows)
+        st.dataframe(tbl, hide_index=True, width="stretch",
+                     column_config={c: st.column_config.NumberColumn(format="localized") for c in tbl.columns if c != "계산 방식"})
+        need_avg = float(tbl.loc[1, "필요 손절액(원)"])
+        need_fifo = float(tbl.loc[2, "필요 손절액(원)"])
+        cur = float(core.scenario_settings(plan).get("loss_krw") or 0)
+        st.caption(f"기준환율 {len(std)}일 · 최근 {std.index[-1]:%Y-%m-%d} {fx_sell:,.2f}원 · 토스 {year} 실현 {toss:,.0f}원 · "
+                   f"수수료 {core.TAX_FEE_RATE * 100:.2f}% (2026 거래내역 실측 0.249%). 손절은 공제 250만 원까지 남기고 계산했어요.")
+        if pd.notna(price):
+            st.markdown(f"**지금 가격 \\${price:.2f}에서 필요한 손절액만큼 팔 때 — 두 방식 나란히**")
+            c = st.columns(2)
+            pref = str(plan.get("harvest_partial_account", "2939"))
+            for col, method, need, title in ((c[0], "avg", need_avg, "이동평균"), (c[1], "fifo", need_fifo, "선입선출 (키움)")):
+                lots = plans.get(method)
+                if lots is None:
+                    continue
+                if method == "avg":
+                    soxl = lots[lots["Ticker"] == "SOXL"]
+                    acc = soxl.assign(w=soxl["CostKRW"] * soxl["Qty"]).groupby("Account", as_index=False)[["w", "Qty"]].sum()
+                    acc["CostKRW"] = acc["w"] / acc["Qty"]
+                    acc["AvgUSD"] = np.nan
+                    hv = core.harvest_by_account(need, acc[["Account", "Qty", "CostKRW", "AvgUSD"]], price * (1 - core.TAX_FEE_RATE),
+                                                 fx_sell, prefer_partial=pref)
+                    h = hv["rows"].drop(columns=["1주 손실(원)"], errors="ignore")
+                else:
+                    h = core.harvest_fifo(need, lots, price, fx_sell, "SOXL", core.TAX_FEE_RATE, prefer_partial=pref)
+                with col:
+                    st.markdown(f"**{title}** · 손절 {need:,.0f}원")
+                    if not h.empty:
+                        st.dataframe(h, hide_index=True, width="stretch",
+                                     column_config={k: st.column_config.NumberColumn(format="localized")
+                                                    for k in ("확정 손실(원)", "들어오는 돈(원)")})
+                        st.caption(f"합계 {int(h['팔 주식'].sum())}주 · 손실 {h['확정 손실(원)'].sum():,.0f}원 · 현금 {h['들어오는 돈(원)'].sum():,.0f}원")
+        if abs(cur - need_fifo) > 100_000:
+            st.info(f"시나리오에 저장된 손절액은 {cur:,.0f}원이에요. 검증값(키움 방식 {need_fifo:,.0f}원 · 이동평균 {need_avg:,.0f}원)과 달라요. "
+                    "더 큰 값으로 잡으면 어느 방식이든 세금 0원이에요.", icon=":material/info:")
+            if st.button(f"손절액을 {max(need_avg, need_fifo):,.0f}원으로 바꾸기", key="tax_need_save") and backend() == "supabase":
+                sc = {**(plan.get(core.SCENARIO_KEY) or {}), "loss_krw": round(max(need_avg, need_fifo))}
+                save_settings(core.SETTINGS_KEY_PLAN, {**plan, core.SCENARIO_KEY: sc})
+                flash("12월 손절액을 검증값으로 바꿨어요.")
+                st.rerun()
+        st.caption("✅ 외부 확인: ① 키움 앱 '해외주식 양도소득세 조회'(2026)의 실현손익이 '선입선출' 줄과 맞는지, "
+                   "② 서울외국환중개 기준환율 화면의 결제일 환율, ③ 2027년 5월 홈택스 신고 결과. "
+                   "⚠️ 추정: 일지 날짜를 결제일로 봤어요(키움 거래내역 '거래일자' = 국내 결제일). 키움 화면의 결제일로 확인하세요.")
+
+
 def journal_realized(journal: pd.DataFrame, year: int) -> tuple[pd.DataFrame, float]:
-    """매매 일지로 키움 그해 실현 손익(원, 매수일·매도일 환율) 계산. (계좌별 표, 합계 원)."""
+    """매매 일지로 키움 그해 실현 손익(원). 서울외국환중개 기준환율·결제일·수수료(필요경비) 기준, 없으면 야후 환율."""
+    tb = tax_basis(journal)
+    if tb is not None:
+        real = core.realized_from_ledger(tb[0], year)
+        return real, float(real["realized_krw"].sum()) if not real.empty else 0.0
     real = core.realized_by_year(journal, year, load_fx_history())
     if real.empty:
         return real, 0.0
@@ -1665,6 +1806,37 @@ def render_principal(journal: pd.DataFrame) -> None:
     st.divider()
 
 
+def render_principle_watch(plan: dict, journal: pd.DataFrame) -> None:
+    """성적표 맨 위: 월별 원칙 준수율 · 계좌 수 증가 경고."""
+    tgt, mx = float(plan["buy_target_krw"]), float(plan["buy_max_krw"])
+    std = load_fx_std(backend())
+    amt = core.daily_buy_amounts(journal, std if len(std) else (fetch_usdkrw() or 1350.0))
+    pm = core.principle_monthly(amt, tgt, mx)
+    st.markdown("#### 원칙 감시 · 월별 준수율")
+    if pm.empty:
+        st.caption("매수 기록이 없어요.")
+        return
+    last = pm.iloc[0]
+    allc = (pm["매수일"] * pm["준수율(%)"]).sum() / pm["매수일"].sum()
+    worst = pm.loc[pm["준수율(%)"].idxmin()]
+    m = st.columns(4)
+    m[0].metric(f"최근 매수 달 ({last['월']})", f"{last['준수율(%)']:.0f}%", f"매수일 {last['매수일']} · 계좌 {last['활동 계좌']}개",
+                delta_color="off", delta_arrow="off", border=True)
+    m[1].metric("전체 준수율", f"{allc:.0f}%", f"{int(pm['매수일'].sum())}매수일", delta_color="off", delta_arrow="off", border=True)
+    m[2].metric("가장 나빴던 달", f"{worst['월']}", f"{worst['준수율(%)']:.0f}% · 계좌 {worst['활동 계좌']}개", delta_color="off",
+                delta_arrow="off", border=True)
+    m[3].metric("계좌가 늘어난 달", f"{int((pm['계좌 변화'] > 0).sum())}번", "늘린 달은 경고 칸에 표시", delta_color="off",
+                delta_arrow="off", border=True)
+    def _hl(row):
+        bad = row["준수율(%)"] < 80 or row["계좌 변화"] > 0
+        return ["background-color: rgba(220,60,60,.18)" if bad else ""] * len(row)
+    st.dataframe(pm.style.apply(_hl, axis=1).format({"준수율(%)": "{:.1f}", "계좌당 하루 평균(원)": "{:,.0f}", "하루 합계 평균(원)": "{:,.0f}"}),
+                 hide_index=True, width="stretch")
+    st.caption(f"준수 = 계좌별 하루 매수가 최대 {mx:,.0f}원 이하. 금액은 그날 서울외국환중개 기준환율로 환산했어요. "
+               "빨간 줄 = 준수율 80% 미만이거나 계좌 수가 늘어난 달. ✅ 외부 확인: 키움 '해외주식 체결내역'의 일별 매수 금액.")
+    st.divider()
+
+
 def render_performance(plan: dict, journal: pd.DataFrame) -> None:
     """연도별·월별 성적표 + 피드백 + 연도 목표 (키움 매매 일지 기준)."""
     if journal is None or journal.empty:
@@ -1672,6 +1844,7 @@ def render_performance(plan: dict, journal: pd.DataFrame) -> None:
         return
     j = journal.copy()
     j["Ticker"] = j["Ticker"].astype(str).str.upper()
+    render_principle_watch(plan, j)
     tick = tuple(sorted(set(j["Ticker"]) | {"SOXX", "QQQ"}))
     closes = load_closes(tick)
     book = core.daily_book(j, closes)
@@ -1691,7 +1864,9 @@ def render_performance(plan: dict, journal: pd.DataFrame) -> None:
     chain = float(yr["수익률(%)"].iloc[0]) if len(yr) and pd.notna(yr["수익률(%)"].iloc[0]) else np.nan
     real_krw = float(sells.loc[sells["date"].dt.year == year, "krw"].sum()) if not sells.empty else 0.0
     jy = j[j["Date"].astype(str).str.startswith(str(year))]
-    prin = core.check_buy_principle(core.daily_buy_amounts(jy, fx_now), float(plan["buy_target_krw"]), float(plan["buy_max_krw"]))
+    std_fx = load_fx_std(backend())
+    prin = core.check_buy_principle(core.daily_buy_amounts(jy, std_fx if len(std_fx) else fx_now),
+                                    float(plan["buy_target_krw"]), float(plan["buy_max_krw"]))
     cy = cycles[cycles["시작"].str.startswith(str(year))] if not cycles.empty else cycles
     done = cy[cy["끝"] != "진행 중"] if not cy.empty else cy
 
@@ -1824,7 +1999,12 @@ def page_ledger() -> None:
         soxl_r = real
         last_day = str(journal["Date"].max())[:10] if not journal.empty else "—"
         st.markdown(f"**매매 일지로 계산한 키움 {year}년 실현 손익 (전 종목): {kiwoom_krw_j:,.0f}원** (\\${kiwoom_usd:,.0f}) "
-                    "· 세금 방식대로 매수일 환율로 원가, 매도일 환율로 매도액을 계산했어요.")
+                    "· 서울외국환중개 기준환율(결제일)로 원가·매도액을 원화로 바꾸고 수수료를 필요경비로 뺐어요 (이동평균).")
+        try:
+            render_tax_check(plan, journal, year)
+        except Exception as exc:
+            LOGGER.exception("세금 검증 실패")
+            st.warning(f"세금 검증을 그리지 못했어요: {exc}")
         if not soxl_r.empty:
             show = soxl_r.rename(columns={"Account": "계좌", "realized_usd": "실현($)", "realized_krw": "실현(원)", "sells": "매도 횟수",
                                           "oversold": "일지에 없는 매도(주)", "first": "일지 시작", "last": "일지 끝", "Ticker": "종목"})

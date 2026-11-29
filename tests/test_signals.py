@@ -648,3 +648,29 @@ def test_harvest_window_task_phases():
     assert "데드라인 D-3" in t("2026-12-25")[1]
     assert t("2026-12-29") is None
     assert core.harvest_window_task(pd.Timestamp("2026-12-14"), done=True) is None
+
+
+def test_tax_ledger_fifo_vs_avg_and_smbs():
+    fx = core.parse_smbs_xml("<c><set label='26.01.02' value='1,400.00'/><set label='26.02.02' value='1,500'/><set label='26.03.02' value='1300'/></c>")
+    assert fx.iloc[0] == 1400 and len(fx) == 3
+    j = pd.DataFrame([
+        {"Date": "2026-01-02", "Time": "08:00:00", "Account": "A", "Ticker": "SOXL", "Action": "Buy", "Qty": 1, "Price": 100, "Format": "3row"},
+        {"Date": "2026-02-02", "Time": "08:00:00", "Account": "A", "Ticker": "SOXL", "Action": "Buy", "Qty": 1, "Price": 50, "Format": "3row"},
+        {"Date": "2026-03-02", "Time": "08:00:00", "Account": "A", "Ticker": "SOXL", "Action": "Sell", "Qty": 1, "Price": 80, "Format": "3row"},
+    ])
+    fifo, lf = core.tax_ledger(j, fx, "fifo")
+    avg, la = core.tax_ledger(j, fx, "avg")
+    assert round(fifo["손익"].iloc[0]) == 80 * 1300 - 100 * 1400
+    assert round(avg["손익"].iloc[0]) == 80 * 1300 - (100 * 1400 + 50 * 1500) / 2
+    assert lf["CostKRW"].iloc[0] == 50 * 1500
+
+
+def test_principle_monthly_flags_account_increase():
+    amt = pd.DataFrame([
+        {"Account": "A", "Date": "2026-01-05", "Ticker": "SOXL", "usd": 1, "krw": 250_000},
+        {"Account": "A", "Date": "2026-02-05", "Ticker": "SOXL", "usd": 1, "krw": 400_000},
+        {"Account": "B", "Date": "2026-02-05", "Ticker": "SOXL", "usd": 1, "krw": 250_000},
+    ])
+    pm = core.principle_monthly(amt, 250_000, 300_000).set_index("월")
+    assert pm.loc["2026-02", "계좌 변화"] == 1 and pm.loc["2026-02", "준수율(%)"] == 50.0
+    assert "계좌 1→2" in pm.loc["2026-02", "경고"]

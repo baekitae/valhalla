@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.29-6"
+CORE_VERSION = "2026.11.30-1"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -3220,14 +3220,18 @@ CYCLE_METHODS = {"①": ("내 방식 40분할 +10% 전량 익절", 40, 0.10, Fal
                  "기타": ("직접 관리", 40, 0.10, False)}
 
 
-def daily_buy_amounts(journal: pd.DataFrame, fx: float) -> pd.DataFrame:
-    """계좌·날짜별 매수 합계(원). 무한매수 1회 = 하루 매수로 봄."""
+def daily_buy_amounts(journal: pd.DataFrame, fx) -> pd.DataFrame:
+    """계좌·날짜별 매수 합계(원). 무한매수 1회 = 하루 매수로 봄. fx = 숫자(한 환율) 또는 날짜별 시리즈(그날 환율)."""
     if journal is None or journal.empty:
         return pd.DataFrame(columns=["Account", "Date", "Ticker", "usd", "krw"])
     b = journal[journal["Action"] == "Buy"].copy()
     b["usd"] = b["Qty"].astype(float) * b["Price"].astype(float)
     g = b.groupby(["Account", "Date", "Ticker"], as_index=False)["usd"].sum()
-    g["krw"] = (g["usd"] * fx).round(0)
+    if isinstance(fx, pd.Series) and len(fx):
+        fxs = fx.dropna().sort_index()
+        g["krw"] = [round(u * fx_on(fxs, d)) for u, d in zip(g["usd"], g["Date"])]
+    else:
+        g["krw"] = (g["usd"] * float(fx)).round(0)
     return g.sort_values(["Date", "Account"])
 
 
@@ -4268,7 +4272,8 @@ def tax_cost_by_account(journal: pd.DataFrame, fx: pd.Series | None, ticker: str
     return pd.DataFrame(rows, columns=cols)
 
 
-def harvest_by_account(loss_krw: float, accounts: pd.DataFrame, price: float, fx: float) -> dict:
+def harvest_by_account(loss_krw: float, accounts: pd.DataFrame, price: float, fx: float,
+                       prefer_partial: str | None = None) -> dict:
     """손절할 금액 → 손실이 큰 계좌부터 '통째로' 팔고, 모자라면 다음 계좌에서 필요한 만큼만.
 
     accounts = [Account, Qty, CostKRW(1주 세금 기준 원가, 원)] — 없으면 AvgUSD × 지금 환율.
@@ -4284,7 +4289,9 @@ def harvest_by_account(loss_krw: float, accounts: pd.DataFrame, price: float, fx
     a["CostKRW"] = a["CostKRW"].fillna(a.get("AvgUSD", 0) * fx)
     a["per"] = a["CostKRW"].astype(float) - price * fx
     a["Qty"] = np.floor(a["Qty"].astype(float))
-    a = a[(a["per"] > 0) & (a["Qty"] > 0)].sort_values("per", ascending=False).reset_index(drop=True)
+    a["_tie"] = (a["Account"].astype(str) == str(prefer_partial or "")).astype(int)   # 손실이 같으면 이 계좌를 마지막(일부)으로
+    a["_per"] = a["per"].round(0)
+    a = a[(a["per"] > 0) & (a["Qty"] > 0)].sort_values(["_per", "_tie"], ascending=[False, True]).reset_index(drop=True)
     need, rows = float(loss_krw), []
     for i, r in a.iterrows():
         if need <= 0:
@@ -4374,6 +4381,25 @@ def harvest_window_task(now: pd.Timestamp, window: dict | None = None, done: boo
     left = (dl - today).days
     return ("warn", f"🔴 12월 손실 실현 데드라인 D-{left} ({dl:%m/%d}) · 1차 기간이 지났어요. 정규장 지정가로, 늦어도 {dl:%m/%d}까지 실행하세요 "
                     "(키움 '연내 최종 매매일' 공지 확인).")
+
+
+TAX_FEE_RATE = 0.0025      # 키움 해외주식 수수료 (2026 거래내역 실측 0.249%) — 필요경비
+
+
+def realized_from_ledger(sells: pd.DataFrame, year: int) -> pd.DataFrame:
+    """tax_ledger 매도 장부 → realized_by_year 와 같은 모양의 계좌·종목별 표."""
+    cols = ["Account", "Ticker", "realized_usd", "realized_krw", "sells", "oversold", "first", "last"]
+    if sells is None or sells.empty:
+        return pd.DataFrame(columns=cols)
+    s = sells[sells["Date"].str[:4] == str(year)]
+    if s.empty:
+        return pd.DataFrame(columns=cols)
+    g = s.groupby(["Account", "Ticker"]).agg(realized_usd=("손익USD", "sum"), realized_krw=("손익", "sum"),
+                                              sells=("Qty", "size"), oversold=("누락수량", "sum"),
+                                              first=("Date", "min"), last=("Date", "max")).reset_index()
+    g["realized_usd"] = g["realized_usd"].round(2)
+    g["realized_krw"] = g["realized_krw"].round(0)
+    return g[cols]
 
 
 # ==========================================================================
@@ -4466,7 +4492,7 @@ def tax_year_summary(sells: pd.DataFrame, year: int) -> dict:
 
 
 def harvest_fifo(loss_krw: float, lots: pd.DataFrame, price: float, fx_sell: float, ticker: str = "SOXL",
-                 fee_rate: float = 0.0, keep_order: list | None = None) -> pd.DataFrame:
+                 fee_rate: float = 0.0, prefer_partial: str | None = None) -> pd.DataFrame:
     """선입선출일 때 계좌별로 팔면 생기는 손실: 계좌의 '가장 오래된 묶음'부터 팔려요.
     손실이 큰 계좌부터 통째로, 모자라면 다음 계좌에서 일부. [계좌, 팔 주식, 확정 손실, 들어오는 돈]."""
     l = lots[(lots["Ticker"] == ticker)].copy()
@@ -4478,7 +4504,7 @@ def harvest_fifo(loss_krw: float, lots: pd.DataFrame, price: float, fx_sell: flo
         qty = int(np.floor(g["Qty"].sum() + 1e-9))
         full = float((g["CostKRW"] * g["Qty"]).sum()) - g["Qty"].sum() * per_sh
         accs.append((acc, qty, full, g))
-    accs.sort(key=lambda a: -a[2] / max(a[1], 1))
+    accs.sort(key=lambda a: (-round(a[2] / max(a[1], 1)), str(a[0]) == str(prefer_partial or "")))
     need, rows = float(loss_krw), []
     for acc, qty, full, g in accs:
         if need <= 0:
@@ -4535,3 +4561,33 @@ def grade_verdicts(log: pd.DataFrame, close: pd.Series, horizon: int = 20) -> pd
                      "종류": {"scenario": "시나리오", "rebuy": "다시 사기"}.get(r.kind, r.kind),
                      "판정": r.verdict, "기록가": price, "20일 뒤": val, "결과": res or "채점 전", "맞음": ok})
     return pd.DataFrame(rows, columns=cols)
+
+
+# ==========================================================================
+# 29. 원칙 감시 — 월별 준수율 · 계좌 수 증가
+# ==========================================================================
+def principle_monthly(amounts: pd.DataFrame, target: float, hard: float) -> pd.DataFrame:
+    """월별: 매수일(계좌·일) · 준수율(최대 이하) · 목표 초과 · 최대 초과 · 활동 계좌 수(변화) · 계좌당 평균 · 하루 합계 평균."""
+    cols = ["월", "매수일", "준수율(%)", f"{target / 10000:.0f}만 초과", f"{hard / 10000:.0f}만 초과", "활동 계좌", "계좌 변화",
+            "계좌당 하루 평균(원)", "하루 합계 평균(원)", "경고"]
+    if amounts is None or amounts.empty:
+        return pd.DataFrame(columns=cols)
+    a = amounts.copy()
+    a["월"] = pd.to_datetime(a["Date"]).dt.strftime("%Y-%m")
+    rows, prev = [], None
+    for m, g in a.groupby("월"):
+        n = len(g)
+        acc = int(g["Account"].nunique())
+        over_h = int((g["krw"] > hard).sum())
+        over_t = int(((g["krw"] > target) & (g["krw"] <= hard)).sum())
+        comp = (n - over_h) / n * 100 if n else np.nan
+        warn = []
+        if prev is not None and acc > prev:
+            warn.append(f"계좌 {prev}→{acc}")
+        if over_h:
+            warn.append(f"최대 초과 {over_h}일")
+        rows.append({"월": m, "매수일": n, "준수율(%)": round(comp, 1), cols[3]: over_t, cols[4]: over_h, "활동 계좌": acc,
+                     "계좌 변화": 0 if prev is None else acc - prev, "계좌당 하루 평균(원)": round(g["krw"].mean()),
+                     "하루 합계 평균(원)": round(g.groupby("Date")["krw"].sum().mean()), "경고": " · ".join(warn)})
+        prev = acc
+    return pd.DataFrame(rows, columns=cols).sort_values("월", ascending=False).reset_index(drop=True)
