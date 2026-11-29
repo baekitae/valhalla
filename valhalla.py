@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.29-3"
+REQUIRED_CORE_VERSION = "2026.11.29-4"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -1231,14 +1231,30 @@ def render_scenario(plan: dict, ins: dict, now: pd.Timestamp, fx: float) -> None
     acc = core.scenario_accounts(kiwoom_cycles(plan, journal), s, snap["price"], fx, float(plan["buy_target_krw"]))
     cyc_ = kiwoom_cycles(plan, journal)
     if float(s.get("loss_krw") or 0) > 0 and not cyc_.empty and not s.get("rebought"):
-        sl = core.shares_for_loss(float(s["loss_krw"]), cyc_.rename(columns={"계좌": "Account", "보유 수량": "Qty", "평단($)": "Avg"})
-                                  [["Account", "Qty", "Avg"]], snap["price"], fx)
-        if sl["shares"]:
-            st.info(f"**{float(s['loss_krw']):,.0f}원 손절하려면 SOXL {sl['shares']}주를 팔아요** (실현 손실 ≈{sl['covered_krw']:,.0f}원, "
-                    f"${snap['price']:.2f}·환율 {fx:,.0f}원 기준). 계좌별: "
-                    + ", ".join(f"{r['계좌']} {int(r['팔 주식 수'])}주" for _, r in sl["rows"].iterrows())
-                    + ". 같은 날 다시 사면 보유 수량은 그대로예요. 판 날 가격·환율로 다시 확인하세요.", icon=":material/calculate:")
-            if sl["covered_krw"] < float(s["loss_krw"]) * 0.99:
+        base = cyc_.rename(columns={"계좌": "Account", "보유 수량": "Qty", "평단($)": "AvgUSD"})[["Account", "Qty", "AvgUSD"]].copy()
+        base["Account"] = base["Account"].astype(str)
+        try:
+            tc = core.tax_cost_by_account(journal, load_fx_history())
+            base = base.merge(tc[["Account", "CostKRW"]], on="Account", how="left")
+        except Exception as exc:
+            LOGGER.warning("세금 기준 원가 실패: %s", exc)
+            base["CostKRW"] = np.nan
+        hv = core.harvest_by_account(float(s["loss_krw"]), base, snap["price"], fx)
+        if hv["shares"]:
+            plan_txt = (f"계좌 **{', '.join(hv['whole'])}** 통째로" if hv["whole"] else "") + \
+                       (f"{' + ' if hv['whole'] else ''}**{hv['part'][0]}에서 {hv['part'][1]}주**" if hv["part"] else "")
+            st.info(f"**{float(s['loss_krw']):,.0f}원 손절 → {plan_txt} = SOXL {hv['shares']}주 · 들어오는 돈 ≈{hv['cash']:,.0f}원** "
+                    f"(확정 손실 ≈{hv['loss']:,.0f}원, ${snap['price']:.2f}·환율 {fx:,.0f}원, 원가는 매수일 환율 기준). "
+                    "손실이 큰 계좌부터 통째로 팔아요. 세금은 모든 계좌를 합쳐 계산하니 결과는 같고 정리만 깔끔해져요.",
+                    icon=":material/calculate:")
+            if hv["alt"]:
+                st.caption(f"{hv['alt']['account']}까지 통째로({hv['alt']['qty']}주) 팔면 손실이 {hv['alt']['excess']:,.0f}원 더 커져요 — "
+                           "남는 손실은 내년으로 넘어가지 않아요. 대신 그 계좌도 현금이 돼요.")
+            with st.expander("계좌별 매도 표", expanded=False):
+                st.dataframe(hv["rows"], hide_index=True, width="stretch",
+                             column_config={c: st.column_config.NumberColumn(format="localized") for c in
+                                            ["1주 손실(원)", "확정 손실(원)", "들어오는 돈(원)"]})
+            if hv["short"] > float(s["loss_krw"]) * 0.01:
                 st.warning("지금 계좌 표의 손실만으로는 그 금액을 다 채우지 못해요.", icon=":material/warning:")
     with st.expander("계좌별 남은 총알 · 다음 매수가 · 익절 지정가", expanded=False):
         if acc.empty:

@@ -623,3 +623,10 @@ def test_principal_table_counts_only_external_flows():
     assert t["순원금"].sum() == 800_000          # 계좌 간 이동은 합치면 0
     assert t.loc["1", "손익"] == 100_000 - 500_000
     assert core.cashflow_kind("대체TOSS출금") == "출금" and core.cashflow_kind("대체외화입금") == "이동입"
+
+
+def test_harvest_by_account_whole_first():
+    acc = pd.DataFrame({"Account": list("ABCD"), "Qty": [38] * 4, "AvgUSD": [160, 164, 150, 162], "CostKRW": [np.nan] * 4})
+    h = core.harvest_by_account(10_000_000, acc, 40.0, 1300.0)
+    assert h["whole"][0] == "B" and h["part"] is not None
+    assert h["loss"] >= 10_000_000 and h["short"] <= 0

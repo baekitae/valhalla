@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.29-3"
+CORE_VERSION = "2026.11.29-4"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -4227,3 +4227,85 @@ def principal_by_year(flows: pd.DataFrame, fx_hist=None, fx_now: float = 1350.0)
     t = pd.DataFrame(out)
     t["누적 순원금"] = t["순원금"].cumsum()
     return t
+
+
+# ==========================================================================
+# 26. 12월 손실 실현을 '계좌 통째로' — 세금 기준(매수일 환율) 원가로 계산
+# ==========================================================================
+def tax_cost_by_account(journal: pd.DataFrame, fx: pd.Series | None, ticker: str = "SOXL") -> pd.DataFrame:
+    """계좌별 남은 수량과 세금 기준 1주 원가(원, 이동평균 · 매수일 환율). [Account, Qty, AvgUSD, CostKRW]."""
+    cols = ["Account", "Qty", "AvgUSD", "CostKRW"]
+    if journal is None or journal.empty:
+        return pd.DataFrame(columns=cols)
+    fxs = fx.dropna().sort_index() if fx is not None and len(fx) else None
+
+    def rate(d):
+        if fxs is None:
+            return np.nan
+        i = fxs.index.searchsorted(pd.Timestamp(d), side="right") - 1
+        return float(fxs.iloc[max(i, 0)])
+    rows = []
+    j = journal[journal["Ticker"].astype(str).str.upper() == ticker]
+    for acc, g in j.groupby("Account"):
+        qty = cost = cost_k = 0.0
+        for r in sort_trades(g).itertuples(index=False):
+            q, pr = float(r.Qty), float(r.Price)
+            if not (q > 0 and pr > 0):
+                continue
+            if r.Action == "Buy":
+                qty += q
+                cost += q * pr
+                cost_k += q * pr * rate(r.Date)
+            elif r.Action == "Sell" and qty > 1e-12:
+                sq = min(q, qty)
+                cost -= cost / qty * sq
+                cost_k -= cost_k / qty * sq
+                qty -= sq
+                if qty <= 1e-9:
+                    qty = cost = cost_k = 0.0
+        if qty > 1e-9:
+            rows.append({"Account": str(acc), "Qty": qty, "AvgUSD": cost / qty, "CostKRW": cost_k / qty})
+    return pd.DataFrame(rows, columns=cols)
+
+
+def harvest_by_account(loss_krw: float, accounts: pd.DataFrame, price: float, fx: float) -> dict:
+    """손절할 금액 → 손실이 큰 계좌부터 '통째로' 팔고, 모자라면 다음 계좌에서 필요한 만큼만.
+
+    accounts = [Account, Qty, CostKRW(1주 세금 기준 원가, 원)] — 없으면 AvgUSD × 지금 환율.
+    돌려주는 것: whole(통째로 팔 계좌), part(계좌, 주식 수), shares, loss, cash(들어오는 돈), short(모자란 손실),
+    alt_whole(다음 계좌도 통째로 팔 때의 손실·초과)."""
+    out = {"whole": [], "part": None, "shares": 0, "loss": 0.0, "cash": 0.0, "short": float(loss_krw or 0),
+           "rows": pd.DataFrame(), "alt": None}
+    if not loss_krw or accounts is None or accounts.empty or not price:
+        return out
+    a = accounts.copy()
+    if "CostKRW" not in a or a["CostKRW"].isna().all():
+        a["CostKRW"] = a["AvgUSD"].astype(float) * fx
+    a["CostKRW"] = a["CostKRW"].fillna(a.get("AvgUSD", 0) * fx)
+    a["per"] = a["CostKRW"].astype(float) - price * fx
+    a["Qty"] = np.floor(a["Qty"].astype(float))
+    a = a[(a["per"] > 0) & (a["Qty"] > 0)].sort_values("per", ascending=False).reset_index(drop=True)
+    need, rows = float(loss_krw), []
+    for i, r in a.iterrows():
+        if need <= 0:
+            break
+        full = r["per"] * r["Qty"]
+        if full <= need:
+            q = int(r["Qty"])
+            out["whole"].append(str(r["Account"]))
+            kind = "통째로"
+        else:
+            q = int(np.ceil(need / r["per"]))
+            out["part"] = (str(r["Account"]), q)
+            out["alt"] = {"account": str(r["Account"]), "qty": int(r["Qty"]), "loss": float(full),
+                          "excess": float(full - need)}
+            kind = "일부"
+        rows.append({"계좌": str(r["Account"]), "방식": kind, "팔 주식": q, "1주 손실(원)": round(r["per"]),
+                     "확정 손실(원)": round(q * r["per"]), "들어오는 돈(원)": round(q * price * fx)})
+        need -= q * r["per"]
+    df = pd.DataFrame(rows)
+    out.update({"rows": df, "shares": int(df["팔 주식"].sum()) if len(df) else 0,
+                "loss": float(df["확정 손실(원)"].sum()) if len(df) else 0.0,
+                "cash": float(df["들어오는 돈(원)"].sum()) if len(df) else 0.0,
+                "short": max(0.0, need)})
+    return out
