@@ -215,6 +215,47 @@ def main() -> int:
                 "notes": {"unit": "계좌 1개 = 1,000만 원 = 1", "window": "2년(504거래일) 롤링, 2000~", "target": "+10% 전량 익절"}})
     sb.table(core.PORTFOLIO_SETTINGS).upsert({"key": core.STRESS_PLANS_KEY, "value": plans}, on_conflict="key").execute()
     print("계획 시뮬레이션 저장 완료")
+
+    # === 최종 비교: 2026 방식 vs 2027 조합 ===
+    q2k = qqq[qqq.index >= "2000-01-01"]
+    joint = pd.concat([sox.pct_change(), qqq.pct_change()], axis=1, keys=["s", "q"]).dropna()
+    joint = joint[joint.index >= "2000-01-01"].values
+    rng = np.random.default_rng(11)
+    nb = int(np.ceil(504 / 20))
+    paths = []
+    for _ in range(500):
+        st_ = rng.integers(0, len(joint) - 20, nb)
+        seg = np.concatenate([joint[x:x + 20] for x in st_])[:504]
+        paths.append(seg)
+    pidx = pd.bdate_range("2001-01-01", periods=504)
+    combo = {}
+    for name, cfg in core.COMBOS.items():
+        df = core.rolling_pair(synth2k, q2k, core.sim_combo, 504, 21, **cfg)
+        cr = {}
+        for cname in crisis_keys:
+            a = synth[synth.index >= CRISES[cname]].iloc[:504]
+            r = core.sim_combo(a, qqq.reindex(a.index).ffill(), **cfg)
+            cr[cname] = {k: r.get(k) for k in ("final", "ruin", "worst_loss_units", "deposited")}
+        real = synth  # 실제 기간 재현: 2025-03-04(첫 계좌 시작) ~ 지금, 실제 SOXL·QQQ
+        rs = soxl[soxl.index >= "2025-03-04"]
+        rr = core.sim_combo(rs, qqq.reindex(rs.index).ffill(), **cfg)
+        bt = []
+        for seg in paths:
+            lr = np.clip(3 * seg[:, 0] - 0.0095 / 252 - 2 * rmean / 252, -0.99, None)
+            a = pd.Series(np.cumprod(1 + lr), index=pidx)
+            b = pd.Series(np.cumprod(1 + seg[:, 1]), index=pidx)
+            bt.append(core.sim_combo(a, b, **cfg))
+        bt = pd.DataFrame(bt)
+        combo[name] = {**summ(df, {"median_worst_loss_units": lambda d: float(d["worst_loss_units"].median()),
+                                   "worst_loss_units": lambda d: float(d["worst_loss_units"].min()),
+                                   "median_deposited": lambda d: float(d["deposited"].median())}),
+                       "boot_ruin": float(bt["ruin"].mean()), "boot_loss": float((bt["final"] < 1).mean()),
+                       "boot_median": float(bt["final"].median()), "boot_p5": float(bt["final"].quantile(0.05)),
+                       "real_2025": {k: rr.get(k) for k in ("final", "worst_loss_units", "deposited", "min")}, "crises": cr, **cfg}
+        print(name, {k: combo[name].get(k) for k in ("loss_share", "median_final", "ruin_share", "boot_ruin", "median_worst_loss_units")})
+    sb.table(core.PORTFOLIO_SETTINGS).upsert({"key": core.COMBO_KEY, "value": r4({"run_at": result["run_at"], "combos": combo})},
+                                              on_conflict="key").execute()
+    print("최종 비교 저장 완료")
     return 0
 
 

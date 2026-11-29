@@ -4898,7 +4898,7 @@ STRESS_PLANS_KEY = "stress_plans"
 
 
 def sim_sizing(price: pd.Series, mode: str = "fixed", splits: int = 40, target: float = 0.10, fee: float = 0.0025,
-               add_after: int = 2, max_accounts: int = 8) -> dict:
+               add_after: int = 2, max_accounts: int = 8, keep_series: bool = False) -> dict:
     """계좌 운용 방식별 결과 (모두 '넣은 돈 대비'로 평가).
     fixed  = 계좌 1개, 사이클마다 처음 금액(1)만 다시 굴리고 이익은 빼 둠(안전 현금).
     compound = 계좌 1개, 이익까지 다시 굴림.
@@ -4938,6 +4938,8 @@ def sim_sizing(price: pd.Series, mode: str = "fixed", splits: int = 40, target: 
         dep[i] = deposited
     ratio = eq / dep
     loss_krw_units = float(np.min(eq - dep))
+    if keep_series:
+        return {"equity": eq, "dep": dep}
     return {"final": float(ratio[-1]), "mdd": float((eq / np.maximum.accumulate(eq) - 1).min()), "min": float(ratio.min()),
             "ruin": bool(ratio.min() <= 0.2), "deposited": float(deposited), "worst_loss_units": loss_krw_units,
             "accounts": accounts}
@@ -4979,3 +4981,34 @@ def rolling_pair(a: pd.Series, b: pd.Series, fn, window: int = 504, step: int = 
         if r:
             rows.append({"start": idx[s], **r})
     return pd.DataFrame(rows)
+
+
+COMBO_KEY = "stress_combo"
+COMBOS = {
+    "A. 2026 방식 (40분할 · 익절 2번마다 계좌 추가)": {"mode": "chase", "splits": 40, "w": 1.0},
+    "B. 40분할 · 계좌 1개 · 이익까지 굴림": {"mode": "compound", "splits": 40, "w": 1.0},
+    "C. 60분할 · 계좌 1개 고정 · 이익 빼 둠": {"mode": "fixed", "splits": 60, "w": 1.0},
+    "D. C + 새 돈 절반 QQQ 적립": {"mode": "fixed", "splits": 60, "w": 0.5},
+    "E. C + 새 돈 30% QQQ 적립": {"mode": "fixed", "splits": 60, "w": 0.7},
+    "F. QQQ 적립만 (참고)": {"mode": "fixed", "splits": 60, "w": 0.0},
+}
+
+
+def sim_combo(lev_price: pd.Series, base_price: pd.Series, mode: str = "fixed", splits: int = 60, w: float = 0.5,
+              months: int = 24, fee: float = 0.0025) -> dict:
+    """무한매수(방식·분할) w + 1배 상품 적립 (1−w). 넣은 돈 대비 결과·최악 손실액(계좌 1개=1)."""
+    idx = lev_price.dropna().index.intersection(base_price.dropna().index)
+    if len(idx) < 30:
+        return {}
+    if w > 0:
+        r = sim_sizing(lev_price.reindex(idx), mode, splits=splits, fee=fee, keep_series=True)
+        ea, da = r["equity"], r["dep"]
+    else:
+        ea, da = np.zeros(len(idx)), np.zeros(len(idx))
+    eb = _dca_equity(base_price.reindex(idx), months, fee) if w < 1 else np.zeros(len(idx))
+    eq = w * ea + (1 - w) * eb
+    dep = w * da + (1 - w)
+    ratio = eq / dep
+    return {"final": float(ratio[-1]), "min": float(ratio.min()), "ruin": bool(ratio.min() <= 0.2),
+            "mdd": float((eq / np.maximum.accumulate(eq) - 1).min()), "worst_loss_units": float(np.min(eq - dep)),
+            "deposited": float(dep[-1])}
