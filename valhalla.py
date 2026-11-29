@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.30-6"
+REQUIRED_CORE_VERSION = "2026.11.30-7"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -4145,7 +4145,23 @@ def render_stress_plans(sp: dict) -> None:
     share = lambda x: "—" if x is None else f"{x * 100:.0f}%"
     won = lambda u: "—" if u is None else f"{u * 1000:,.0f}만"
     tabs = st.tabs(["④ 최종 비교 · 2026 방식 vs 2027 조합", "① 계좌 늘리기 vs 고정", "② 분할 수", "③ 1배 상품 섞기",
-                    "⑤ 매달 수익 구조 (QQQ 무한매수)"])
+                    "⑤ 매달 수익 구조 (QQQ 무한매수)", "⑥ 추세 확인될 때만 키우기 (G·H안)"])
+    with tabs[5]:
+        tr = (load_settings(core.TREND_KEY, backend()) or {}).get("plans") or {}
+        if tr:
+            rows = []
+            for k, x in sorted(tr.items()):
+                rl = x.get("real") or {}
+                rows.append({"방식": k, "손실로 끝난 비율": share(x.get("loss_share")), "넣은 돈 대비 중간": pct(x.get("median_final", 1) - 1),
+                             "전멸(롤링/가상)": f"{share(x.get('ruin_share'))} / {share(x.get('boot_ruin'))}",
+                             "순이익 중간": won(x.get("median_net")), "순이익 좋은 5%": won(x.get("p95_net")),
+                             "보통 최대 손실": won(x.get("median_worst_net")), "최악 손실": won(x.get("worst_net")),
+                             "넣는 돈": won(x.get("median_deposited")),
+                             **{f"실제 {n}": won(v.get("net")) for n, v in rl.items()}})
+            st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+            on_sh = next(iter(tr.values())).get("trend_on_share")
+            st.caption(f"추세 켜짐 = 반도체 지수 종가 > 200일선 그리고 50일선 > 200일선 (하루 늦게 적용). 2000년 이후 켜져 있던 날 {share(on_sh)}. "
+                       "금액은 계좌 1개 = 1,000만 원 기준 순이익(평가 − 넣은 돈). '실제'는 실제 SOXL·QQQ 가격으로 돌린 값.")
     with tabs[4]:
         inc = (load_settings("stress_income", backend()) or {}).get("income") or {}
         if inc:
