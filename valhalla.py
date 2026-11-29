@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.30-8"
+REQUIRED_CORE_VERSION = "2026.11.30-9"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -1353,7 +1353,8 @@ def render_scenario(plan: dict, ins: dict, now: pd.Timestamp, fx: float) -> None
                                             ["1주 손실(원)", "확정 손실(원)", "들어오는 돈(원)"]})
             if hv["short"] > float(s["loss_krw"]) * 0.01:
                 st.warning("지금 계좌 표의 손실만으로는 그 금액을 다 채우지 못해요.", icon=":material/warning:")
-            rb = core.rebuy_method(snap, hv["cash"], fx, float(plan["buy_target_krw"]))
+            pr_ = core.principle_on(now.strftime("%Y-%m-%d"), plan.get("principle_history"))
+            rb = core.rebuy_method(snap, hv["cash"], fx, float(pr_["target"]), int(pr_["splits"]))
             st.success(f"**판 돈 ≈{hv['cash']:,.0f}원 다시 사기 → {rb['mode']}** · {rb['why']} {rb['detail']}"
                        + (" ⏳ 큰 발표 전후라 발표가 지나고 정하세요." if rb["wait"] else ""),
                        icon=":material/shopping_cart:")
@@ -1494,16 +1495,60 @@ def render_h_plan(plan: dict, journal: pd.DataFrame, price: float, fx: float) ->
         m[3].metric("최근 1년 켜진 날", f"{stt['on_share_1y'] * 100:.0f}%", f"기준일 {stt['date']}", delta_color="off", delta_arrow="off", border=True)
     (st.warning if act["level"] == "stop" else st.info)(act["text"], icon=":material/trending_up:")
     auto_soxl = h_soxl_account_value(plan, journal, price, fx)
-    prog = core.h_progress(h, price, fx, auto_soxl)
+    hold_df, _ = load_portfolio(backend())
+    qqq_auto = None
+    if hold_df is not None and not hold_df.empty and (hold_df["ticker"] == "QQQ").any():
+        qsh = float(hold_df.loc[hold_df["ticker"] == "QQQ", "shares"].astype(float).sum())
+        qpx = (load_snapshot(("QQQ",)).get("QQQ") or (np.nan,))[0]
+        if pd.notna(qpx):
+            qqq_auto = qsh * float(qpx) * fx
+    prog = core.h_progress({**h, **({"qqq_krw": qqq_auto} if qqq_auto is not None else {})}, price, fx, auto_soxl)
     st.dataframe(prog, hide_index=True, width="stretch",
                  column_config={"지금(원)": st.column_config.NumberColumn(format="localized"),
                                 "목표(원)": st.column_config.NumberColumn(format="localized"),
                                 "진행률(%)": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%.0f%%")})
+    with st.expander("추세 신호 검증 · 과거 + 오늘부터 모의 대기금 2,000만", expanded=False, icon=":material/fact_check:"):
+        rg = (load_settings(core.TREND_KEY, backend()) or {}).get("regime") or {}
+        if rg:
+            pc = lambda x: "—" if x is None else f"{x * 100:+.1f}%"
+            sh_ = lambda x: "—" if x is None else f"{x * 100:.0f}%"
+            st.markdown("**과거: 추세가 켜졌을 때와 꺼졌을 때, 그다음 20거래일 SOXL 수익률**")
+            st.dataframe(pd.DataFrame([{"기간": k, "켜짐 평균": pc(v.get("avg_on")), "꺼짐 평균": pc(v.get("avg_off")),
+                                        "켜짐 때 오른 비율": sh_(v.get("up_on")), "꺼짐 때 오른 비율": sh_(v.get("up_off")),
+                                        "신호 맞은 비율": sh_(v.get("hit")), "켜짐 최악": pc(v.get("worst_on")),
+                                        "켜짐 일수": v.get("days_on"), "꺼짐 일수": v.get("days_off")} for k, v in rg.items()]),
+                         hide_index=True, width="stretch")
+        try:
+            vlog = pd.DataFrame(core._rows(get_supabase().table(core.VERDICT_TABLE).select("*").eq("kind", "trend").order("day")
+                                           .limit(2000).execute())) if backend() == "supabase" else pd.DataFrame()
+        except Exception:
+            vlog = pd.DataFrame()
+        soxl_c = load_long("SOXL", "2y", False)
+        gt = core.grade_trend_log(vlog, soxl_c["Close"]) if (not vlog.empty and soxl_c is not None) else {}
+        st.markdown("**앞으로: 판정 장부에 매일 장 마감 전 기록한 추세로 모의 대기금 굴리기**")
+        if not gt:
+            st.caption("첫 기록은 미국 장중(한국 새벽 4시 전후) 자동으로 생겨요. 기록이 쌓이면 여기서 '신호대로 했으면' 결과가 나와요.")
+        else:
+            m = st.columns(4)
+            m[0].metric("모의 대기금 (신호대로)", f"{gt['paper_krw']:,.0f}원", f"{(gt['paper_krw'] / gt['cash_krw'] - 1) * 100:+.1f}%", border=True)
+            m[1].metric("그냥 SOXL 보유", f"{gt['hold_krw']:,.0f}원", f"{(gt['hold_krw'] / gt['cash_krw'] - 1) * 100:+.1f}%", border=True)
+            m[2].metric("예금에 그대로", f"{gt['cash_krw']:,.0f}원", f"{gt['start']}부터", delta_color="off", delta_arrow="off", border=True)
+            m[3].metric("20일 뒤 맞은 비율", "채점 전" if gt["hit"] is None else f"{gt['hit'] * 100:.0f}%", f"{gt['graded']}건 채점",
+                        delta_color="off", delta_arrow="off", border=True)
+            r_ = gt["rows"].copy()
+            r_["맞음"] = r_["맞음"].map({True: "✅", False: "❌"}).fillna("대기")
+            st.dataframe(r_.iloc[::-1], hide_index=True, width="stretch",
+                         column_config={"기록가": st.column_config.NumberColumn(format="$%.2f"),
+                                        "20일 뒤": st.column_config.NumberColumn(format="%+.1f%%")})
+            if gt["trades"]:
+                st.caption("모의 거래: " + " · ".join(f"{d} {k} ${p:.2f}" for d, k, p in gt["trades"]))
+        st.caption("기록은 수정할 수 없는 판정 장부(DB 트리거)에 남아요. 돈이 모였을 때 '신호대로 하면 정말 맞았는지'를 이 표로 먼저 확인하세요.")
     with st.expander("H안 금액 고치기 (대기금 · 추세 보유 주식 · QQQ)", expanded=False):
         c = st.columns(4)
         res = c[0].number_input("대기금 현금(원)", 0, 1_000_000_000, int(h["reserve_cash_krw"] or 0), 100_000, key="h_res")
         hold = c[1].number_input("추세 보유 SOXL(주)", 0, 100_000, int(h["hold_shares"] or 0), 1, key="h_hold")
-        qqq = c[2].number_input("QQQ 평가(원)", 0, 1_000_000_000, int(h["qqq_krw"] or 0), 100_000, key="h_qqq")
+        qqq = c[2].number_input("QQQ 평가(원)", 0, 1_000_000_000, int(qqq_auto if qqq_auto is not None else h["qqq_krw"] or 0), 100_000,
+                                key="h_qqq", disabled=qqq_auto is not None, help="내 포트폴리오(토스)에 QQQ가 있으면 자동 계산돼요.")
         sx = c[3].number_input("SOXL 무한매수 계좌(원)", 0, 1_000_000_000, int(auto_soxl if auto_soxl is not None else h["soxl_acct_krw"] or 0),
                                100_000, key="h_sx", disabled=auto_soxl is not None,
                                help="2027 구조가 켜지면 '새 사이클' 계좌 평가로 자동 계산돼요.")
@@ -1589,7 +1634,7 @@ def page_briefing() -> None:
     # 원칙 점검 (최근 2주 매수)
     journal, _ = load_table("trade_journal")
     std_fx = load_fx_std(backend())
-    amt = core.daily_buy_amounts(journal, std_fx if len(std_fx) else fx)
+    amt = core.apply_principles(core.daily_buy_amounts(journal, std_fx if len(std_fx) else fx), plan.get("principle_history"))
     recent = amt[pd.to_datetime(amt["Date"]) >= now - pd.Timedelta(days=14)] if not amt.empty else amt
     pm = core.principle_monthly(amt, plan["buy_target_krw"], plan["buy_max_krw"])
     if len(pm) and pm.iloc[0]["월"] == now.strftime("%Y-%m") and pm.iloc[0]["계좌 변화"] > 0:
@@ -1707,7 +1752,7 @@ def page_principles() -> None:
     section("원칙을 지키고 있나요?", "키움 매매 일지로 계좌·날짜별 하루 매수 금액을 점검해요 (그날 기준환율로 원화 환산).")
     journal, _ = load_table("trade_journal")
     std_fx = load_fx_std(backend())
-    amt = core.daily_buy_amounts(journal, std_fx if len(std_fx) else fx)
+    amt = core.apply_principles(core.daily_buy_amounts(journal, std_fx if len(std_fx) else fx), plan.get("principle_history"))
     if amt.empty:
         st.caption("매매 일지가 비어 있어요.")
     else:
@@ -2011,7 +2056,7 @@ def render_principle_watch(plan: dict, journal: pd.DataFrame) -> None:
     """성적표 맨 위: 월별 원칙 준수율 · 계좌 수 증가 경고."""
     tgt, mx = float(plan["buy_target_krw"]), float(plan["buy_max_krw"])
     std = load_fx_std(backend())
-    amt = core.daily_buy_amounts(journal, std if len(std) else (fetch_usdkrw() or 1350.0))
+    amt = core.apply_principles(core.daily_buy_amounts(journal, std if len(std) else (fetch_usdkrw() or 1350.0)), plan.get("principle_history"))
     pm = core.principle_monthly(amt, tgt, mx)
     st.markdown("#### 원칙 감시 · 월별 준수율")
     if pm.empty:
@@ -2033,7 +2078,8 @@ def render_principle_watch(plan: dict, journal: pd.DataFrame) -> None:
         return ["background-color: rgba(220,60,60,.18)" if bad else ""] * len(row)
     st.dataframe(pm.style.apply(_hl, axis=1).format({"준수율(%)": "{:.1f}", "계좌당 하루 평균(원)": "{:,.0f}", "하루 합계 평균(원)": "{:,.0f}"}),
                  hide_index=True, width="stretch")
-    st.caption(f"준수 = 계좌별 하루 매수가 최대 {mx:,.0f}원 이하. 금액은 그날 서울외국환중개 기준환율로 환산했어요. "
+    st.caption(f"준수 = 계좌별 하루 매수가 그날 원칙의 최대 이하 (2026-11까지 30만 · 2026-12부터 H안 20만, 지금 원칙 목표 {tgt:,.0f} · 최대 {mx:,.0f}원). "
+               "금액은 그날 서울외국환중개 기준환율로 환산했어요. "
                "빨간 줄 = 준수율 80% 미만이거나 계좌 수가 늘어난 달. ✅ 외부 확인: 키움 '해외주식 체결내역'의 일별 매수 금액.")
     st.divider()
 
@@ -2066,7 +2112,8 @@ def render_performance(plan: dict, journal: pd.DataFrame) -> None:
     real_krw = float(sells.loc[sells["date"].dt.year == year, "krw"].sum()) if not sells.empty else 0.0
     jy = j[j["Date"].astype(str).str.startswith(str(year))]
     std_fx = load_fx_std(backend())
-    prin = core.check_buy_principle(core.daily_buy_amounts(jy, std_fx if len(std_fx) else fx_now),
+    prin = core.check_buy_principle(core.apply_principles(core.daily_buy_amounts(jy, std_fx if len(std_fx) else fx_now),
+                                                          plan.get("principle_history")),
                                     float(plan["buy_target_krw"]), float(plan["buy_max_krw"]))
     cy = cycles[cycles["시작"].str.startswith(str(year))] if not cycles.empty else cycles
     done = cy[cy["끝"] != "진행 중"] if not cy.empty else cy

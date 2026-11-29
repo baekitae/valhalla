@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.30-8"
+CORE_VERSION = "2026.11.30-9"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -3214,7 +3214,8 @@ DEFAULT_PRINCIPLES = {
     "extra": [],                                            # 사용자가 나중에 추가하는 원칙(문장)
 }
 TAX = {"deduction_krw": 2_500_000, "rate": 0.22}
-CYCLE_METHODS = {"①": ("내 방식 40분할 +10% 전량 익절", 40, 0.10, False),
+CYCLE_METHODS = {"⑥": ("H안 60분할 +10% 전량 익절 · 이익 빼 둠", 60, 0.10, False),
+                 "①": ("내 방식 40분할 +10% 전량 익절", 40, 0.10, False),
                  "②": ("V2형 별지점 1/4 분할 익절", 40, 0.10, True),
                  "④": ("V2형 + 쿼터 손절 + 200일선", 40, 0.10, True),
                  "기타": ("직접 관리", 40, 0.10, False)}
@@ -3235,14 +3236,42 @@ def daily_buy_amounts(journal: pd.DataFrame, fx) -> pd.DataFrame:
     return g.sort_values(["Date", "Account"])
 
 
+PRINCIPLE_HISTORY_DEFAULT = [{"from": "2000-01-01", "target": 250_000, "max": 300_000, "splits": 40},
+                             {"from": "2026-12-01", "target": 170_000, "max": 200_000, "splits": 60}]
+
+
+def principle_on(day, history: list | None = None) -> dict:
+    """그날 적용되는 하루 매수 원칙 (기간별)."""
+    hist = sorted(history or PRINCIPLE_HISTORY_DEFAULT, key=lambda x: x["from"])
+    cur = hist[0]
+    for h in hist:
+        if str(day)[:10] >= h["from"]:
+            cur = h
+    return cur
+
+
+def apply_principles(amounts: pd.DataFrame, history: list | None = None) -> pd.DataFrame:
+    """매수 표에 그날 원칙(목표·최대)을 붙여요 — 2026년 매수는 25만/30만, H안 뒤는 17만/20만으로 따로 채점."""
+    a = amounts.copy()
+    if a.empty:
+        a["tgt"], a["hard"] = [], []
+        return a
+    ps = [principle_on(d, history) for d in a["Date"]]
+    a["tgt"] = [p["target"] for p in ps]
+    a["hard"] = [p["max"] for p in ps]
+    return a
+
+
 def check_buy_principle(amounts: pd.DataFrame, target: float, hard: float) -> dict:
-    """원칙 점검: 하루 매수가 최대치를 넘은 날, 목표를 넘은 날."""
+    """원칙 점검: 하루 매수가 최대치를 넘은 날, 목표를 넘은 날. 표에 tgt·hard 칸이 있으면 줄마다 그 원칙으로."""
     if amounts is None or amounts.empty:
         return {"days": 0, "over_hard": pd.DataFrame(), "over_target": 0, "share_ok": np.nan}
-    over_h = amounts[amounts["krw"] > hard]
-    over_t = amounts[(amounts["krw"] > target) & (amounts["krw"] <= hard)]
+    h = amounts["hard"] if "hard" in amounts else hard
+    t = amounts["tgt"] if "tgt" in amounts else target
+    over_h = amounts[amounts["krw"] > h]
+    over_t = amounts[(amounts["krw"] > t) & (amounts["krw"] <= h)]
     return {"days": len(amounts), "over_hard": over_h, "over_target": len(over_t),
-            "share_ok": round(float((amounts["krw"] <= hard).mean() * 100), 1)}
+            "share_ok": round(float((amounts["krw"] <= h).mean() * 100), 1)}
 
 
 def buy_qty_for_budget(price_usd: float, fx: float, target: float, hard: float) -> dict:
@@ -4554,6 +4583,9 @@ def grade_verdicts(log: pd.DataFrame, close: pd.Series, horizon: int = 20) -> pd
                 lo, rl = float(pay.get("low") or 0), float(pay.get("res_low") or np.inf)
                 ok = {"A": val < price, "B": lo <= val <= rl, "C": val >= rl, "D": val > price}.get(r.verdict)
                 res = f"{(val / price - 1) * 100:+.1f}%"
+            elif r.kind == "trend":
+                ok = (val > price) if str(r.verdict) == "on" else (val <= price)
+                res = f"{(val / price - 1) * 100:+.1f}%"
             elif r.kind == "rebuy":
                 avg = float(after.iloc[:horizon].mean())
                 ok = (avg <= price) if str(r.verdict) == "무한매수" else (avg > price)
@@ -4561,7 +4593,7 @@ def grade_verdicts(log: pd.DataFrame, close: pd.Series, horizon: int = 20) -> pd
         rec = pd.Timestamp(r.recorded_at)
         rec = rec.tz_convert("Asia/Seoul") if rec.tzinfo else rec
         rows.append({"기록 시각(한국)": rec.strftime("%m/%d %H:%M"), "미국 날짜": day.strftime("%Y-%m-%d"),
-                     "종류": {"scenario": "시나리오", "rebuy": "다시 사기"}.get(r.kind, r.kind),
+                     "종류": {"scenario": "시나리오", "rebuy": "다시 사기", "trend": "추세(H안)"}.get(r.kind, r.kind),
                      "판정": r.verdict, "기록가": price, "20일 뒤": val, "결과": res or "채점 전", "맞음": ok})
     return pd.DataFrame(rows, columns=cols)
 
@@ -4581,8 +4613,10 @@ def principle_monthly(amounts: pd.DataFrame, target: float, hard: float) -> pd.D
     for m, g in a.groupby("월"):
         n = len(g)
         acc = int(g["Account"].nunique())
-        over_h = int((g["krw"] > hard).sum())
-        over_t = int(((g["krw"] > target) & (g["krw"] <= hard)).sum())
+        hh = g["hard"] if "hard" in g else hard
+        tt = g["tgt"] if "tgt" in g else target
+        over_h = int((g["krw"] > hh).sum())
+        over_t = int(((g["krw"] > tt) & (g["krw"] <= hh)).sum())
         comp = (n - over_h) / n * 100 if n else np.nan
         warn = []
         if prev is not None and acc > prev:
@@ -5192,3 +5226,53 @@ def h_progress(h: dict, price: float, fx: float, soxl_acct_krw: float | None = N
     tot, tgt = df["지금(원)"].sum(), df["목표(원)"].sum()
     return pd.concat([df, pd.DataFrame([{"칸": "합계", "지금(원)": tot, "목표(원)": tgt, "진행률(%)": tot / tgt * 100}])],
                      ignore_index=True)
+
+
+def regime_returns(price: pd.Series, on: pd.Series, horizon: int = 20) -> dict:
+    """추세 켜짐/꺼짐일 때 그다음 horizon 거래일 수익률 (켜짐이면 오르고 꺼짐이면 내렸어야 '맞음')."""
+    p = price.dropna()
+    o = on.reindex(p.index).fillna(False).astype(bool)
+    fwd = p.shift(-horizon) / p - 1
+    d = pd.DataFrame({"on": o, "fwd": fwd}).dropna()
+    if d.empty:
+        return {}
+    a, b = d[d["on"]], d[~d["on"]]
+    return {"days_on": int(len(a)), "days_off": int(len(b)), "avg_on": float(a["fwd"].mean()) if len(a) else None,
+            "avg_off": float(b["fwd"].mean()) if len(b) else None, "up_on": float((a["fwd"] > 0).mean()) if len(a) else None,
+            "up_off": float((b["fwd"] > 0).mean()) if len(b) else None,
+            "hit": float(((d["on"] & (d["fwd"] > 0)) | (~d["on"] & (d["fwd"] <= 0))).mean()),
+            "worst_on": float(a["fwd"].min()) if len(a) else None, "worst_off": float(b["fwd"].min()) if len(b) else None}
+
+
+def grade_trend_log(log: pd.DataFrame, close: pd.Series, start_krw: float = 20_000_000, fee: float = 0.0025,
+                    horizon: int = 20) -> dict:
+    """앞으로 검증: 판정 장부의 'trend' 줄(장 마감 전 기록)로 모의 대기금을 굴려 봐요.
+    켜짐 기록 + 미보유 → 기록가에 전액 매수 / 꺼짐 기록 + 보유 → 기록가에 전부 매도. 비교: 첫 기록가에 사서 보유 · 현금."""
+    t = log[log["kind"] == "trend"].sort_values("day") if log is not None and not log.empty else pd.DataFrame()
+    if t.empty:
+        return {}
+    close = close.dropna().sort_index()
+    cash, sh, trades = 1.0, 0.0, []
+    rows = []
+    for r in t.itertuples(index=False):
+        px = float(r.price)
+        on = str(r.verdict) == "on"
+        if on and sh == 0:
+            sh, cash = cash * (1 - fee) / px, 0.0
+            trades.append((str(r.day), "매수", px))
+        elif not on and sh > 0:
+            cash, sh = sh * px * (1 - fee), 0.0
+            trades.append((str(r.day), "매도", px))
+        after = close[close.index > pd.Timestamp(r.day)]
+        fwd = float(after.iloc[horizon - 1] / px - 1) if len(after) >= horizon else None
+        ok = None if fwd is None else ((fwd > 0) if on else (fwd <= 0))
+        rows.append({"미국 날짜": str(r.day)[:10], "추세": "🟢 켜짐" if on else "⚪ 꺼짐", "기록가": px,
+                     f"{horizon}일 뒤": None if fwd is None else fwd * 100, "맞음": ok})
+    last = float(close.iloc[-1])
+    eq = cash + sh * last
+    first = float(t["price"].iloc[0])
+    df = pd.DataFrame(rows)
+    graded = df.dropna(subset=["맞음"])
+    return {"rows": df, "trades": trades, "paper_krw": eq * start_krw, "hold_krw": last / first * (1 - fee) * start_krw,
+            "cash_krw": start_krw, "start": str(t["day"].iloc[0])[:10], "hit": float(graded["맞음"].mean()) if len(graded) else None,
+            "graded": int(len(graded)), "holding": sh > 0}

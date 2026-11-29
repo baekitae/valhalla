@@ -347,7 +347,11 @@ def main() -> int:
                        "crises": cr, "real": real, "trend_on_share": float(on_all[on_all.index >= "2000-01-01"].mean())}
         print(name, {k: trend[name][k] for k in ("loss_share", "median_final", "ruin_share", "median_net", "p95_net",
                                                  "median_worst_net", "boot_ruin")}, trend[name]["real"])
-    sb.table(core.PORTFOLIO_SETTINGS).upsert({"key": core.TREND_KEY, "value": r4({"run_at": result["run_at"], "plans": trend})},
+    regime = {"합성 SOXL 2000~": core.regime_returns(synth2k, on_all),
+              "실제 SOXL 2010~": core.regime_returns(soxl, on_all),
+              "실제 SOXL 최근 2년": core.regime_returns(soxl[soxl.index >= soxl.index[-1] - pd.Timedelta(days=730)], on_all)}
+    print("추세별 20일 뒤", regime)
+    sb.table(core.PORTFOLIO_SETTINGS).upsert({"key": core.TREND_KEY, "value": r4({"run_at": result["run_at"], "plans": trend, "regime": regime})},
                                               on_conflict="key").execute()
     print("G안 저장 완료")
     return 0

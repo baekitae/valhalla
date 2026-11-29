@@ -741,3 +741,18 @@ def test_trend_state_and_h_action():
     assert b["sell"] == 50
     p = core.h_progress({"reserve_cash_krw": 5_000_000}, 36.57, 1342.7, 6_000_000)
     assert p.iloc[-1]["지금(원)"] == 11_000_000
+
+
+def test_principle_history_and_trend_log():
+    amt = pd.DataFrame([{"Account": "A", "Date": "2026-06-01", "Ticker": "SOXL", "usd": 1, "krw": 280_000},
+                        {"Account": "A", "Date": "2026-12-15", "Ticker": "SOXL", "usd": 1, "krw": 280_000}])
+    a = core.apply_principles(amt)
+    chk = core.check_buy_principle(a, 0, 0)
+    assert len(chk["over_hard"]) == 1 and chk["over_hard"]["Date"].iloc[0] == "2026-12-15"
+    close = pd.Series(np.linspace(30, 60, 60), index=pd.bdate_range("2026-12-01", periods=60))
+    log = pd.DataFrame([{"day": "2026-12-01", "kind": "trend", "verdict": "on", "price": 30.0},
+                        {"day": "2026-12-02", "kind": "trend", "verdict": "on", "price": 30.5}])
+    g = core.grade_trend_log(log, close)
+    assert g["paper_krw"] > g["cash_krw"] and g["holding"]
+    rr = core.regime_returns(close, pd.Series(True, index=close.index))
+    assert rr["avg_on"] > 0

@@ -81,6 +81,14 @@ def main() -> int:
         {**base, "kind": "rebuy", "verdict": rb["mode"], "reason": rb["why"],
          "payload": _js({"wait": rb["wait"], "scenario": snap["code"], "et": now_et.strftime("%H:%M")})},
     ]
+    # H안 추세 상태 (어제까지의 종가 기준 — 오늘 장중 줄은 빼고) · 실행 가격 = 지금 SOXL
+    sox_done = sox[sox.index < day]
+    tst = core.trend_state(sox_done["Close"])
+    if tst:
+        recs.append({**base, "kind": "trend", "verdict": "on" if tst["on"] else "off",
+                     "reason": f"반도체 지수 {tst['close']:,.0f} · 200일선 {tst['ma200']:,.0f} ({tst['gap200']:+.1f}%) · 50일선 {tst['ma50']:,.0f}",
+                     "payload": _js({"sox": tst["close"], "ma200": tst["ma200"], "ma50": tst["ma50"], "since": tst["since"],
+                                     "asof": tst["date"], "et": now_et.strftime("%H:%M")})})
     sb.table(core.VERDICT_TABLE).upsert(recs, on_conflict="day,kind", ignore_duplicates=True).execute()
     print(f"{day.date()} {now_et:%H:%M} ET · SOXL ${snap['price']:.2f} · 시나리오 {snap['code']} · 다시 사기 {rb['mode']}")
     return 0
