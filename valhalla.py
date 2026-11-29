@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.30-2"
+REQUIRED_CORE_VERSION = "2026.11.30-3"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -1078,6 +1078,106 @@ def load_last_run(backend_name: str) -> dict:
         return {}
 
 
+def harvest_now(plan: dict, journal: pd.DataFrame, cyc_: pd.DataFrame, price: float, fx: float):
+    """12월 손절 계좌별 매도안 (기준환율·수수료 포함 이동평균 원가, 같은 손실이면 정한 순서). (결과, 기준환율)."""
+    s = core.scenario_settings(plan)
+    base = cyc_.rename(columns={"계좌": "Account", "보유 수량": "Qty", "평단($)": "AvgUSD"})[["Account", "Qty", "AvgUSD"]].copy()
+    base["Account"] = base["Account"].astype(str)
+    try:
+        tb = tax_basis(journal)
+        if tb is not None:
+            lots = tb[1][tb[1]["Ticker"] == "SOXL"]
+            tc = lots.assign(w=lots["CostKRW"] * lots["Qty"]).groupby("Account", as_index=False)[["w", "Qty"]].sum()
+            tc["CostKRW"] = tc["w"] / tc["Qty"]
+        else:
+            tc = core.tax_cost_by_account(journal, load_fx_history())
+        base = base.merge(tc[["Account", "CostKRW"]], on="Account", how="left")
+    except Exception as exc:
+        LOGGER.warning("세금 기준 원가 실패: %s", exc)
+        base["CostKRW"] = np.nan
+    std = load_fx_std(backend())
+    fx_tax = float(std.iloc[-1]) if len(std) else fx
+    hv = core.harvest_by_account(float(s.get("loss_krw") or 0), base, price * (1 - core.TAX_FEE_RATE), fx_tax,
+                                 prefer_partial=plan.get("harvest_order", core.HARVEST_ORDER_DEFAULT))
+    return hv, fx_tax
+
+
+def render_roles(plan: dict, journal: pd.DataFrame, price: float, fx: float) -> None:
+    """2027 계좌 구조: 역할 · 회복 계좌 단계 정리 · 새 계좌 여력."""
+    roles, active = core.account_roles(plan)
+    st.markdown("#### 2027 계좌 구조 · 새 사이클 · 회복 · 빈 계좌")
+    pos = core.positions_by_account(journal) if journal is not None and not journal.empty else pd.DataFrame()
+    qty = {}
+    if not pos.empty:
+        p = pos[(pos["Ticker"] == "SOXL") & (pos["Qty"] > 1e-9)]
+        qty = {str(a): float(q) for a, q in zip(p["Account"], p["Qty"])}
+    sold = {}
+    if not active:
+        cyc_ = kiwoom_cycles(plan, journal)
+        if not cyc_.empty and pd.notna(price):
+            hv, _ = harvest_now(plan, journal, cyc_, price, fx)
+            if not hv["rows"].empty:
+                sold = {str(r["계좌"]): int(r["팔 주식"]) for _, r in hv["rows"].iterrows()}
+    rows = []
+    for acc in sorted(set(roles) | set(qty)):
+        now_q = qty.get(acc, 0.0)
+        after = now_q if active else max(0.0, now_q - sold.get(acc, 0))
+        rows.append({"계좌": acc, "2027 역할": roles.get(acc, "회복"), "지금 보유": now_q,
+                     "12월 손절 뒤 보유": after, "12월 매도(예정)": sold.get(acc, 0) if not active else 0})
+    tbl = pd.DataFrame(rows)
+    edited = st.data_editor(tbl, hide_index=True, width="stretch", key="roles_editor", disabled=["계좌", "지금 보유", "12월 손절 뒤 보유", "12월 매도(예정)"],
+                            column_config={"2027 역할": st.column_config.SelectboxColumn(options=core.ROLES[1:], required=True),
+                                           "지금 보유": st.column_config.NumberColumn(format="%.0f"),
+                                           "12월 손절 뒤 보유": st.column_config.NumberColumn(format="%.0f")})
+    c = st.columns([1, 1, 2])
+    if c[0].button("역할 저장", key="roles_save") and backend() == "supabase":
+        cur = plan.get(core.ROLE_KEY) or {}
+        save_settings(core.SETTINGS_KEY_PLAN, {**plan, core.ROLE_KEY: {**cur, "planned": dict(zip(edited["계좌"], edited["2027 역할"]))}})
+        flash("2027 계좌 역할을 저장했어요.")
+        st.rerun()
+    c[1].markdown("**🟢 적용 중**" if active else "**⏳ 12월 손절 뒤 적용**")
+    c[2].caption("시나리오에서 '다시 샀음'을 체크하면 이 구조가 켜져요. 회복 계좌는 사지 않고 단계 가격에서만 정리해요.")
+    rec_q = float(edited.loc[edited["2027 역할"] == "회복", "12월 손절 뒤 보유"].sum())
+    if rec_q > 0 and pd.notna(price):
+        done = (plan.get(core.ROLE_KEY) or {}).get("recovery_done") or []
+        rp = core.recovery_plan(rec_q, price, fx, plan.get("recovery_tranches", core.RECOVERY_TRANCHES), done=done)
+        st.markdown(f"**회복 계좌 {rec_q:.0f}주 · 단계 정리 (1/3씩)** — 지금 가치 ≈{rec_q * price * fx:,.0f}원")
+        st.dataframe(rp, hide_index=True, width="stretch",
+                     column_config={"가격": st.column_config.NumberColumn(format="$%.0f"),
+                                    "들어오는 돈(원)": st.column_config.NumberColumn(format="localized"),
+                                    "누적(원)": st.column_config.NumberColumn(format="localized")})
+        p1, p2 = core.recovery_price_for_value(rec_q, core.ACCOUNT_UNIT_KRW, fx), core.recovery_price_for_value(rec_q, 2 * core.ACCOUNT_UNIT_KRW, fx)
+        st.caption(f"새 사이클 계좌 1개(1,000만)로 시작. 회복 계좌 전체 가치가 1,000만이 되는 가격 ≈ \\${p1:.0f}, 2,000만 ≈ \\${p2:.0f}. "
+                   "정리한 돈이 1,000만 원 모일 때마다 빈 계좌를 새 사이클로 바꿔요. $56(매물대 띠 위) 아래에서는 팔지 않아요. "
+                   "들어오는 돈은 지금 환율 기준이에요.")
+        if active:
+            for i, t in enumerate(plan.get("recovery_tranches", core.RECOVERY_TRANCHES)):
+                if i not in done and price >= t and st.button(f"{i + 1}단계 정리했어요", key=f"rec_done_{i}") and backend() == "supabase":
+                    cur = plan.get(core.ROLE_KEY) or {}
+                    save_settings(core.SETTINGS_KEY_PLAN, {**plan, core.ROLE_KEY: {**cur, "recovery_done": sorted(set(done) | {i})}})
+                    st.rerun()
+    st.divider()
+
+
+def render_checklist(plan: dict, journal: pd.DataFrame, year: int) -> None:
+    """12월 실행 체크리스트 (자동 상태)."""
+    tax_after = None
+    try:
+        tb = tax_basis(journal, "fifo")
+        if tb is not None:
+            gain = core.tax_year_summary(tb[0], year)["gain"]
+            tax_after = gain + float(plan.get("realized_toss_krw", 0) or 0) - core.TAX["deduction_krw"]
+    except Exception as exc:
+        LOGGER.warning("체크리스트 세금 계산 실패: %s", exc)
+    krows = pd.DataFrame(load_settings("kiwoom_tax_rows", backend()).get("rows") or [])
+    steps = core.harvest_checklist(journal, krows, plan, year, tax_after, plan.get(core.HARVEST_WINDOW_KEY))
+    done = sum(1 for x in steps if x["됨"])
+    with st.expander(f"12월 실행 체크리스트 · {done}/{len(steps)}", expanded=0 < done < len(steps), icon=":material/checklist:"):
+        for x in steps:
+            st.markdown(f"{'✅' if x['됨'] else '⬜'} **{x['단계']}** — {x['설명']}")
+        st.caption("상태는 매매 일지·키움 양도소득 대조·시나리오 설정으로 자동 판정해요. 매도한 날 키움 거래내역 CSV를 사이드바에서 동기화하세요.")
+
+
 def kiwoom_cycles(plan: dict, journal: pd.DataFrame) -> pd.DataFrame:
     """키움 무한매수 계좌 표: 저장된 표가 있으면 그것, 없으면 매매 일지로 계산한 값."""
     cols = ["계좌", "기법", "보유 수량", "평단($)", "회차", "예산(원)", "1회 매수(원)"]
@@ -1231,24 +1331,7 @@ def render_scenario(plan: dict, ins: dict, now: pd.Timestamp, fx: float) -> None
     acc = core.scenario_accounts(kiwoom_cycles(plan, journal), s, snap["price"], fx, float(plan["buy_target_krw"]))
     cyc_ = kiwoom_cycles(plan, journal)
     if float(s.get("loss_krw") or 0) > 0 and not cyc_.empty and not s.get("rebought"):
-        base = cyc_.rename(columns={"계좌": "Account", "보유 수량": "Qty", "평단($)": "AvgUSD"})[["Account", "Qty", "AvgUSD"]].copy()
-        base["Account"] = base["Account"].astype(str)
-        try:
-            tb = tax_basis(journal)
-            if tb is not None:
-                lots = tb[1][tb[1]["Ticker"] == "SOXL"]
-                tc = lots.assign(w=lots["CostKRW"] * lots["Qty"]).groupby("Account", as_index=False)[["w", "Qty"]].sum()
-                tc["CostKRW"] = tc["w"] / tc["Qty"]
-            else:
-                tc = core.tax_cost_by_account(journal, load_fx_history())
-            base = base.merge(tc[["Account", "CostKRW"]], on="Account", how="left")
-        except Exception as exc:
-            LOGGER.warning("세금 기준 원가 실패: %s", exc)
-            base["CostKRW"] = np.nan
-        std = load_fx_std(backend())
-        fx_tax = float(std.iloc[-1]) if len(std) else fx
-        hv = core.harvest_by_account(float(s["loss_krw"]), base, snap["price"] * (1 - core.TAX_FEE_RATE), fx_tax,
-                                     prefer_partial=plan.get("harvest_order", core.HARVEST_ORDER_DEFAULT))
+        hv, fx_tax = harvest_now(plan, journal, cyc_, snap["price"], fx)
         if hv["shares"]:
             plan_txt = (f"계좌 **{', '.join(hv['whole'])}** 통째로" if hv["whole"] else "") + \
                        (f"{' + ' if hv['whole'] else ''}**{hv['part'][0]}에서 {hv['part'][1]}주**" if hv["part"] else "")
@@ -1269,6 +1352,11 @@ def render_scenario(plan: dict, ins: dict, now: pd.Timestamp, fx: float) -> None
             st.success(f"**판 돈 ≈{hv['cash']:,.0f}원 다시 사기 → {rb['mode']}** · {rb['why']} {rb['detail']}"
                        + (" ⏳ 큰 발표 전후라 발표가 지나고 정하세요." if rb["wait"] else ""),
                        icon=":material/shopping_cart:")
+    if now.month == 12 or (now.month == 11 and now.day >= 20) or (now.month == 1 and now.day <= 31):
+        try:
+            render_checklist(plan, journal, now.year if now.month >= 11 else now.year - 1)
+        except Exception as exc:
+            LOGGER.warning("체크리스트 실패: %s", exc)
     with st.expander("계좌별 남은 총알 · 다음 매수가 · 익절 지정가", expanded=False):
         if acc.empty:
             st.caption("세금·사이클 페이지의 계좌 표가 비어 있어요.")
@@ -1382,6 +1470,17 @@ def page_briefing() -> None:
                                   bool(core.scenario_settings(plan).get("rebought")))
     if ht:
         tasks.append(ht)
+    # 2027 구조: 회복 계좌 단계 정리 가격 도달
+    try:
+        roles_, on_ = core.account_roles(plan)
+        if on_ and soxl and pd.notna(soxl[0]):
+            done_ = (plan.get(core.ROLE_KEY) or {}).get("recovery_done") or []
+            for i, t in enumerate(plan.get("recovery_tranches", core.RECOVERY_TRANCHES)):
+                if i not in done_ and soxl[0] >= t:
+                    tasks.append(("stop", f"회복 계좌 {i + 1}단계 정리 가격(${t:.0f}) 도달 — SOXL ${soxl[0]:.2f}. 세금·사이클 → 2027 계좌 구조에서 팔 주식 수를 확인하세요."))
+                    break
+    except Exception as exc:
+        LOGGER.warning("회복 계좌 점검 실패: %s", exc)
     # 반등 판별 감시선
     reb = (ins.get("rebound") or {}).get("latest") or {}
     if reb and reb.get("outcome") is None:
@@ -1653,7 +1752,7 @@ def render_tax_check(plan: dict, journal: pd.DataFrame, year: int) -> None:
         need_fifo = float(tbl.loc[2, "필요 손절액(원)"])
         cur = float(core.scenario_settings(plan).get("loss_krw") or 0)
         st.caption(f"기준환율 {len(std)}일 · 최근 {std.index[-1]:%Y-%m-%d} {fx_sell:,.2f}원 · 토스 {year} 실현 {toss:,.0f}원 · "
-                   f"수수료 {core.TAX_FEE_RATE * 100:.2f}% (2026 거래내역 실측 0.249%). 손절은 공제 250만 원까지 남기고 계산했어요.")
+                   f"수수료 {core.TAX_FEE_RATE * 100:.4f}% (키움 양도소득 로트 실측). 손절은 공제 250만 원까지 남기고 계산했어요.")
         if pd.notna(price):
             st.markdown(f"**지금 가격 \\${price:.2f}에서 필요한 손절액만큼 팔 때 — 두 방식 나란히**")
             c = st.columns(2)
@@ -2009,6 +2108,7 @@ def page_ledger() -> None:
             save_settings(core.SETTINGS_KEY_PLAN, {**plan, "cycles": edited.dropna(subset=["계좌"]).to_dict("records")})
             flash("무한매수 계좌 표를 저장했어요.")
             st.rerun()
+        roles_, roles_on = core.account_roles(plan)
         if pd.notna(price) and not edited.empty:
             rows = []
             for _, r in edited.dropna(subset=["계좌"]).iterrows():
@@ -2017,14 +2117,26 @@ def page_ledger() -> None:
                                         str(r.get("기법") or "①"), float(r.get("예산(원)") or 0), unit, fx)
                 q = core.buy_qty_for_budget(price, fx, min(unit, plan["buy_max_krw"]), plan["buy_max_krw"])
                 over = " ⚠️원칙 초과" if unit > plan["buy_max_krw"] else ""
-                rows.append({"계좌": r["계좌"], "기법": r.get("기법"), **stt, "오늘 살 수량": f"{q['qty']}주 (≈{q['krw']:,}원){over}"})
+                role = roles_.get(str(r["계좌"]), "무한매수") if roles_on else "무한매수"
+                todo = (f"{q['qty']}주 (≈{q['krw']:,}원){over}" if role in ("무한매수", "새 사이클")
+                        else ("회복 · 사지 않음 (단계 정리만)" if role == "회복" else "빈 계좌 · 대기"))
+                rows.append({"계좌": r["계좌"], "역할": role, "기법": r.get("기법"), **stt, "오늘 살 수량": todo})
             st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch",
                          column_config={"투입(원)": st.column_config.NumberColumn(format="%d"),
                                         "남은 예산(원)": st.column_config.NumberColumn(format="%d")})
             st.caption(f"SOXL ${price:.2f} · 환율 {fx:,.0f}원. 목표가는 ①이면 평단 +10%, V2형은 별지점(평단 × (1.10 − 회차/200))도 함께 봐요. "
                        f"오늘 살 수량은 원칙({plan['buy_target_krw']:,}원, 최대 {plan['buy_max_krw']:,}원) 안에서 계산했어요.")
+        try:
+            render_roles(plan, journal, price, fx)
+        except Exception as exc:
+            LOGGER.exception("계좌 구조 실패")
+            st.warning(f"2027 계좌 구조를 그리지 못했어요: {exc}")
     with t2:
         year = now_kst().year
+        try:
+            render_checklist(plan, journal, year)
+        except Exception as exc:
+            LOGGER.warning("체크리스트 실패: %s", exc)
         real, kiwoom_krw_j = journal_realized(journal, year)
         kiwoom_usd = float(real["realized_usd"].sum()) if not real.empty else 0.0
         soxl_r = real

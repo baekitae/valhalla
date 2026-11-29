@@ -687,3 +687,16 @@ def test_reconcile_tax_matches_fifo_lot():
     fx = pd.Series([1478.80, 1481.10], index=pd.to_datetime(["2026-03-05", "2026-04-10"]))
     r = core.reconcile_tax(kw, j, fx)
     assert r["lot_ok"] == 1 and r["fx_ok"] == 1 and abs(r["gain_v"] - r["gain_kw"]) < 10
+
+
+def test_recovery_plan_and_checklist():
+    rp = core.recovery_plan(175, 36.57, 1342.7)
+    assert rp["팔 주식"].sum() == 175 and rp["새 계좌 여력"].iloc[-1] == 2
+    j = pd.DataFrame([
+        {"Date": "2026-12-14", "Time": "08:00:00", "Account": "9801", "Ticker": "SOXL", "Action": "Sell", "Qty": 38, "Price": 40, "Format": "3row"},
+        {"Date": "2026-12-14", "Time": "08:00:00", "Account": "9801", "Ticker": "SOXL", "Action": "Buy", "Qty": 5, "Price": 40, "Format": "3row"},
+    ])
+    st_ = core.harvest_checklist(j, None, {}, 2026, -1000.0)
+    assert st_[0]["됨"] and st_[1]["됨"] and st_[4]["됨"] and not st_[3]["됨"] and not st_[5]["됨"]
+    roles, active = core.account_roles({})
+    assert roles["9801"] == "새 사이클" and not active

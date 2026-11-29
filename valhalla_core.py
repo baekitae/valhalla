@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.30-2"
+CORE_VERSION = "2026.11.30-3"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -4385,7 +4385,7 @@ def harvest_window_task(now: pd.Timestamp, window: dict | None = None, done: boo
                     "(키움 '연내 최종 매매일' 공지 확인).")
 
 
-TAX_FEE_RATE = 0.0025      # 키움 해외주식 수수료 (2026 거래내역 실측 0.249%) — 필요경비
+TAX_FEE_RATE = 0.0025047   # 키움 필요경비 실측: 양도소득 로트 237개의 필요경비 ÷ (매도금액+매수금액)
 
 
 def realized_from_ledger(sells: pd.DataFrame, year: int) -> pd.DataFrame:
@@ -4682,3 +4682,81 @@ def reconcile_tax(kw: pd.DataFrame, journal: pd.DataFrame, fx: pd.Series, fee_ra
     m["차이(원)"] = (m["발할라 손익"] - m["Gain"]).round(0)
     return {"rows": m, "lots": len(m), "lot_ok": int((m["로트"] == "✅").sum()), "fx_ok": int((m["환율"] == "✅").sum()),
             "fx_n": len(m), "gain_kw": float(m["Gain"].sum()), "gain_v": float(m["발할라 손익"].sum())}
+
+
+# ==========================================================================
+# 31. 2027 계좌 구조: 새 사이클 · 회복 · 빈 계좌 · 회복 계좌 단계 정리
+# ==========================================================================
+ROLE_KEY = "account_roles"
+ROLES = ["무한매수", "새 사이클", "회복", "빈 계좌"]
+ROLES_2027_DEFAULT = {"9801": "새 사이클", "1682": "빈 계좌", "3261": "빈 계좌", "2939": "회복",
+                      "4077": "회복", "5450": "회복", "6802": "회복", "7473": "회복"}
+RECOVERY_TRANCHES = [70.0, 85.0, 102.0]
+ACCOUNT_UNIT_KRW = 10_000_000          # 40분할 × 25만 = 계좌 하나
+
+
+def account_roles(plan: dict) -> tuple[dict, bool]:
+    """(계좌→역할, 적용 중?) — 12월 손절 뒤 '다시 샀음'을 체크하면 2027 구조가 적용돼요."""
+    saved = (plan or {}).get(ROLE_KEY) or {}
+    roles = {**ROLES_2027_DEFAULT, **(saved.get("planned") or {})}
+    active = bool(saved.get("active")) or bool(scenario_settings(plan).get("rebought"))
+    return roles, active
+
+
+def recovery_plan(recovery_qty: float, price: float, fx: float, tranches=None, unit_krw: float = ACCOUNT_UNIT_KRW,
+                  done: list | None = None) -> pd.DataFrame:
+    """회복 계좌 주식을 단계 가격에서 1/3씩 정리할 때: 팔 주식 · 들어오는 돈 · 누적 · 새 계좌 여력."""
+    tranches = list(tranches or RECOVERY_TRANCHES)
+    n = len(tranches)
+    q = int(np.floor(recovery_qty + 1e-9))
+    base, rest = divmod(q, n)
+    rows, cum = [], 0.0
+    for i, t in enumerate(tranches):
+        sh = base + (1 if i < rest else 0)
+        cash = sh * t * fx
+        cum += cash
+        status = "✅ 정리함" if done and i in done else ("🟢 도달" if price >= t else f"{(t / price - 1) * 100:+.0f}% 남음")
+        rows.append({"단계": f"{i + 1}단계", "가격": t, "팔 주식": sh, "들어오는 돈(원)": round(cash),
+                     "누적(원)": round(cum), "새 계좌 여력": int(cum // unit_krw), "상태": status})
+    return pd.DataFrame(rows)
+
+
+def recovery_price_for_value(recovery_qty: float, value_krw: float, fx: float) -> float:
+    """회복 계좌 전체 가치가 value_krw 가 되는 SOXL 가격."""
+    return value_krw / (recovery_qty * fx) if recovery_qty > 0 and fx > 0 else np.nan
+
+
+# ==========================================================================
+# 32. 12월 실행 체크리스트 (자동 상태)
+# ==========================================================================
+def harvest_checklist(journal: pd.DataFrame, kiwoom_rows: pd.DataFrame | None, plan: dict, year: int,
+                      tax_after: float | None, window: dict | None = None) -> list[dict]:
+    """매도 → 다시 사기 → 일지 동기화 → 키움 양도소득 대조 → 세금 0원 → '다시 샀음' 체크.
+    tax_after = 실행 반영 뒤 과세표준(키움+토스−공제, 원). 0 이하면 세금 0원."""
+    w = {**HARVEST_WINDOW_DEFAULT, **(window or {})}
+    dl = str(w["deadline"]) if len(str(w["deadline"])) > 5 else f"{year}-{w['deadline']}"
+    start = str(w["start"]) if len(str(w["start"])) > 5 else f"{year}-{w['start']}"
+    j = journal if journal is not None else pd.DataFrame(columns=JOURNAL_COLUMNS)
+    dec = j[(j["Date"].astype(str) >= f"{year}-12-01") & (j["Date"].astype(str) <= f"{year}-12-31")]
+    sells = dec[dec["Action"] == "Sell"]
+    first_sell = str(sells["Date"].min())[:10] if len(sells) else None
+    rebuys = dec[(dec["Action"] == "Buy") & (dec["Date"].astype(str) >= (first_sell or "9999"))] if first_sell else dec.iloc[0:0]
+    kdec = kiwoom_rows is not None and not kiwoom_rows.empty and \
+        (kiwoom_rows["SellDate"].astype(str) >= f"{year}-12-01").any()
+    rebought = bool(scenario_settings(plan).get("rebought"))
+    steps = [
+        {"단계": "1. 12월 매도 (1차 기간·데드라인 안)", "됨": bool(first_sell),
+         "설명": f"{first_sell} 매도 {sells['Qty'].astype(float).sum():.0f}주 · 계좌 {', '.join(sorted(sells['Account'].astype(str).unique()))}"
+         if first_sell else f"{start[5:]}~ 데드라인 {dl[5:]} · 브리핑 '계좌별 매도 표' 대로"},
+        {"단계": "2. 같은 날 다시 사기 (판정대로)", "됨": bool(len(rebuys)),
+         "설명": f"{len(rebuys)}건 · {rebuys['Qty'].astype(float).sum():.0f}주" if len(rebuys) else "브리핑 '다시 사기' 판정: 무한매수면 1회차부터"},
+        {"단계": "3. 키움 거래내역 CSV 동기화", "됨": bool(first_sell),
+         "설명": "일지에 12월 매도가 들어오면 완료" if not first_sell else f"일지 마지막 {str(j['Date'].max())[:10]}"},
+        {"단계": "4. 키움 양도소득 내역 다시 대조", "됨": bool(kdec),
+         "설명": "세금 검증 칸에 12월분 양도소득 CSV 올리기" if not kdec else "12월 매도 로트 대조됨"},
+        {"단계": "5. 세금 0원 확인", "됨": (tax_after is not None and tax_after <= 0 and bool(first_sell)),
+         "설명": "실행 뒤 계산" if tax_after is None or not first_sell else f"과세표준 {tax_after:,.0f}원"},
+        {"단계": "6. 시나리오에서 '다시 샀음' 체크 → 2027 구조 적용", "됨": rebought,
+         "설명": "체크하면 계좌 역할(새 사이클·회복·빈 계좌)이 켜져요" if not rebought else "적용 중"},
+    ]
+    return steps
