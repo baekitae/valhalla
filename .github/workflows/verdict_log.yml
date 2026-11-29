@@ -1,0 +1,24 @@
+name: 판정 장부 (장 마감 전 기록)
+
+on:
+  schedule:
+    # 미국 장중 (UTC 19:00 = 동부 14:00 겨울 / 15:00 여름) · 마감 1~2시간 전
+    - cron: "0 19 * * 1-5"
+  workflow_dispatch: {}
+
+jobs:
+  verdict:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install pandas numpy yfinance supabase
+      - name: 판정 기록 (수정 불가)
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: python jobs/verdict_log.py

@@ -4499,3 +4499,39 @@ def harvest_fifo(loss_krw: float, lots: pd.DataFrame, price: float, fx_sell: flo
                      "들어오는 돈(원)": round(n * per_sh)})
         need -= got
     return pd.DataFrame(rows)
+
+
+# ==========================================================================
+# 28. 판정 장부 (수정 불가) · 20거래일 뒤 채점
+# ==========================================================================
+def grade_verdicts(log: pd.DataFrame, close: pd.Series, horizon: int = 20) -> pd.DataFrame:
+    """판정 장부 채점. 기준 가격 = 기록 당시 가격(장중).
+    scenario: A=20일 뒤 기록가보다 낮음, B=저점~띠 아래쪽 안, C=띠 아래쪽 위 유지, D=기록가보다 높음.
+    rebuy: '무한매수'면 다음 20거래일 평균 종가 ≤ 기록가(나눠 산 게 더 쌈), '절반…'이면 평균 > 기록가."""
+    cols = ["기록 시각(한국)", "미국 날짜", "종류", "판정", "기록가", "20일 뒤", "결과", "맞음"]
+    if log is None or log.empty:
+        return pd.DataFrame(columns=cols)
+    close = close.dropna().sort_index()
+    rows = []
+    for r in log.sort_values(["day", "kind"]).itertuples(index=False):
+        day = pd.Timestamp(r.day)
+        price = float(r.price) if r.price is not None else np.nan
+        pay = r.payload if isinstance(r.payload, dict) else {}
+        after = close[close.index > day]
+        res, ok, val = "", None, np.nan
+        if len(after) >= horizon:
+            val = float(after.iloc[horizon - 1])
+            if r.kind == "scenario":
+                lo, rl = float(pay.get("low") or 0), float(pay.get("res_low") or np.inf)
+                ok = {"A": val < price, "B": lo <= val <= rl, "C": val >= rl, "D": val > price}.get(r.verdict)
+                res = f"{(val / price - 1) * 100:+.1f}%"
+            elif r.kind == "rebuy":
+                avg = float(after.iloc[:horizon].mean())
+                ok = (avg <= price) if str(r.verdict) == "무한매수" else (avg > price)
+                res = f"20일 평균 ${avg:.2f}"
+        rec = pd.Timestamp(r.recorded_at)
+        rec = rec.tz_convert("Asia/Seoul") if rec.tzinfo else rec
+        rows.append({"기록 시각(한국)": rec.strftime("%m/%d %H:%M"), "미국 날짜": day.strftime("%Y-%m-%d"),
+                     "종류": {"scenario": "시나리오", "rebuy": "다시 사기"}.get(r.kind, r.kind),
+                     "판정": r.verdict, "기록가": price, "20일 뒤": val, "결과": res or "채점 전", "맞음": ok})
+    return pd.DataFrame(rows, columns=cols)

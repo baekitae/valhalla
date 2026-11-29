@@ -50,8 +50,8 @@ def main() -> int:
     # 날짜 뜻 검증: 일지 날짜(=결제일 가정)의 직전 미국 거래일 고가~저가 안에 체결가가 있는지
     if os.environ.get("CHECK_DATES", "1") == "1":
         import yfinance as yf
-        j = core._rows(sb.table("trade_journal").select("Date,Account,Ticker,Action,Price").eq("Ticker", "SOXL").execute())
-        j = pd.DataFrame(j)
+        j = pd.DataFrame(core.sb_fetch_all(sb, "trade_journal"))
+        j = j[(j["Ticker"] == "SOXL") & (j["Date"].astype(str) >= "2026-01-01")]
         px = core.clean_ohlcv(yf.download("SOXL", start="2024-12-01", auto_adjust=False, progress=False, threads=False))
         same = prev = both = none = 0
         for r in j.itertuples(index=False):
@@ -69,7 +69,7 @@ def main() -> int:
                 same += 1
             else:
                 none += 1
-        print(f"날짜 검증 SOXL {len(j)}건: 직전 미국 거래일 범위만 {prev} · 같은 날만 {same} · 둘 다 {both} · 어느 쪽도 아님 {none}")
+        print(f"날짜 검증 SOXL 2026 {len(j)}건: 직전 미국 거래일 범위만 {prev} · 같은 날만 {same} · 둘 다 {both} · 어느 쪽도 아님 {none}")
     return 0
 
 
