@@ -2252,7 +2252,8 @@ def page_ledger() -> None:
                          column_config={"투입(원)": st.column_config.NumberColumn(format="%d"),
                                         "남은 예산(원)": st.column_config.NumberColumn(format="%d")})
             st.caption(f"SOXL ${price:.2f} · 환율 {fx:,.0f}원. 목표가는 ①이면 평단 +10%, V2형은 별지점(평단 × (1.10 − 회차/200))도 함께 봐요. "
-                       f"오늘 살 수량은 원칙({plan['buy_target_krw']:,}원, 최대 {plan['buy_max_krw']:,}원) 안에서 계산했어요.")
+                       f"오늘 살 수량은 그 사이클을 시작한 때의 원칙 안에서 계산해요 (지금 계좌들 25만·최대 30만, 12월 새 사이클부터 "
+                       f"{plan['buy_target_krw']:,}원 적립·최대 {plan['buy_max_krw']:,}원).")
         try:
             render_roles(plan, journal, price, fx)
         except Exception as exc:
