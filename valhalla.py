@@ -4102,7 +4102,7 @@ def render_stress(st_: dict) -> None:
     cr = st_.get("crises") or {}
     if cr:
         st.markdown("**② 위기 구간에서 시작했다면 (2년)**")
-        rows = [{"구간": k, "기초지수(SOX)": pct(x["underlying"] - 1), "무한매수 결과": pct(x["final"] - 1), "최대 낙폭": pct(x["mdd"]),
+        rows = [{"구간": k, "SOXL 그냥 보유(합성)": pct(x["underlying"] - 1), "무한매수 결과": pct(x["final"] - 1), "최대 낙폭": pct(x["mdd"]),
                  "전멸": "💀" if x["ruin"] else "", "익절 사이클": x["cycles"],
                  "최저점 뒤 원금 회복": f"{x['recover_days']}일" if x.get("recover_days") is not None else "못 함",
                  "QQQ 나눠 사기": pct(x["qqq_dca_final"] - 1) if x.get("qqq_dca_final") else "—"} for k, x in cr.items()]
