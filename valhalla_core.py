@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.30-10"
+CORE_VERSION = "2026.11.30-11"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -3238,7 +3238,7 @@ def daily_buy_amounts(journal: pd.DataFrame, fx) -> pd.DataFrame:
 
 
 PRINCIPLE_HISTORY_DEFAULT = [{"from": "2000-01-01", "target": 250_000, "max": 300_000, "splits": 40},
-                             {"from": "2026-12-01", "target": 170_000, "max": 200_000, "splits": 60}]
+                             {"from": "2026-12-01", "target": 170_000, "max": 200_000, "splits": 60, "carry": True}]
 
 
 def principle_on(day, history: list | None = None) -> dict:
@@ -5324,22 +5324,30 @@ def grade_trend_log(log: pd.DataFrame, close: pd.Series, start_krw: float = 20_0
 
 
 def carry_buy(price_usd: float, fx: float, target: float, journal: pd.DataFrame, account: str, today,
-              ticker: str = "SOXL", cap_days: int = 5) -> dict | None:
-    """1주 가격 > 하루 목표면 '예산 이월': 사이클 시작(마지막 전량 매도 다음 날)부터 하루 목표를 적립하고
-    지금까지 산 금액을 뺀 잔액이 1주 값 이상이면 1주(이상) 매수. 쉬는 날이 길어져도 적립은 최대 cap_days일치까지만.
-    1주 가격이 목표 이하면 None (평소처럼 매일 사요)."""
-    px_krw = price_usd * fx
-    if not price_usd or px_krw <= target:
+              ticker: str = "SOXL", cap_days: int = 5, hard: float | None = None, always: bool = False,
+              budget: float | None = None) -> dict | None:
+    """적립 방식: 사이클 시작(마지막 전량 매도 다음 거래일)부터 하루 target 씩 적립 − 이미 산 돈 = 적립금.
+    적립금으로 살 수 있는 만큼 사되 하루 최대 hard 원(1주가 hard 보다 비싸면 1주). 적립금은 최대 cap_days일치·남은 예산까지.
+    always=False 면 1주 가격 > target 일 때만 적용 (그 밖엔 None → 평소대로)."""
+    px_krw = price_usd * fx if price_usd else 0.0
+    if not price_usd or (not always and px_krw <= target):
         return None
     j = journal[(journal["Account"].astype(str) == str(account)) & (journal["Ticker"] == ticker)] if journal is not None and not journal.empty else pd.DataFrame()
-    sells = j[j["Action"] == "Sell"]
+    sells = j[j["Action"] == "Sell"] if len(j) else j
     start = (pd.Timestamp(sells["Date"].max()) + pd.offsets.BDay(1)) if len(sells) else (pd.Timestamp(j["Date"].min()) if len(j) else pd.Timestamp(today))
     t = pd.Timestamp(today)
     days = max(1, len(pd.bdate_range(start, t)))
-    buys = j[(j["Action"] == "Buy") & (pd.to_datetime(j["Date"]) >= start)]
-    spent = float((buys["Qty"].astype(float) * buys["Price"].astype(float)).sum()) * fx
-    bal = max(0.0, min(days * target - spent, cap_days * target))     # 적립 − 쓴 돈, 최대 cap_days일치
+    buys = j[(j["Action"] == "Buy") & (pd.to_datetime(j["Date"]) >= start)] if len(j) else j
+    spent = float((buys["Qty"].astype(float) * buys["Price"].astype(float)).sum()) * fx if len(buys) else 0.0
+    bal = max(0.0, min(days * target - spent, cap_days * target))
+    if budget:
+        bal = min(bal, max(0.0, budget - spent))
     q = int(bal // px_krw)
-    return {"qty": q, "balance": bal, "px_krw": px_krw, "next_in": 0 if q else int(np.ceil((px_krw - bal) / target)),
-            "text": (f"예산 이월 · 오늘 {q}주 매수 (적립 {bal:,.0f}원 ≥ 1주 {px_krw:,.0f}원)" if q else
-                     f"예산 이월 · 오늘은 쉬기 (적립 {bal:,.0f}원 < 1주 {px_krw:,.0f}원, 약 {int(np.ceil((px_krw - bal) / target))}일 뒤 1주)")}
+    if hard and px_krw <= hard:
+        q = min(q, int(hard // px_krw))
+    elif hard and px_krw > hard:
+        q = min(q, 1)
+    nxt = 0 if q else int(np.ceil((px_krw - bal) / target)) if target else 0
+    return {"qty": q, "balance": bal, "px_krw": px_krw, "next_in": nxt, "krw": round(q * px_krw),
+            "text": (f"적립 {bal:,.0f}원 → 오늘 {q}주 (≈{q * px_krw:,.0f}원)" if q else
+                     f"적립 {bal:,.0f}원 < 1주 {px_krw:,.0f}원 → 오늘은 쉬기 (약 {nxt}일 뒤)")}

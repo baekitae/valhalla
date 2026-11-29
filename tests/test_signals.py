@@ -774,8 +774,10 @@ def test_carry_buy_and_five_day_eval():
         {"Date": "2026-12-16", "Time": "08:00:00", "Account": "9801", "Ticker": "SOXL", "Action": "Buy", "Qty": 1, "Price": 186, "Format": "3row"},
     ])
     assert core.carry_buy(100, 1343, 170_000, j, "9801", "2026-12-17") is None          # 1주 13만 → 평소대로
-    cb = core.carry_buy(186, 1343, 170_000, j, "9801", "2026-12-17")                    # 1주 25만
-    assert cb["qty"] in (0, 1) and "예산 이월" in cb["text"]
+    cb = core.carry_buy(186, 1343, 170_000, j, "9801", "2026-12-17", hard=200_000)      # 1주 25만
+    assert cb["qty"] == 1 and "적립" in cb["text"]
+    c9 = core.carry_buy(67, 1343, 170_000, j.iloc[:1], "9801", "2026-12-16", hard=200_000, always=True)   # 1주 9만, 2일째
+    assert c9["qty"] == 2 and c9["krw"] <= 200_000
     amt = pd.DataFrame([{"Account": "A", "Date": "2026-12-15", "Ticker": "SOXL", "usd": 186, "qty": 1, "krw": 250_000},
                         {"Account": "A", "Date": "2026-12-17", "Ticker": "SOXL", "usd": 186, "qty": 1, "krw": 250_000}])
     a = core.apply_principles(amt)

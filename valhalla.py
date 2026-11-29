@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.30-10"
+REQUIRED_CORE_VERSION = "2026.11.30-11"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -2082,7 +2082,7 @@ def render_principle_watch(plan: dict, journal: pd.DataFrame) -> None:
     st.dataframe(pm.style.apply(_hl, axis=1).format({"준수율(%)": "{:.1f}", "계좌당 하루 평균(원)": "{:,.0f}", "하루 합계 평균(원)": "{:,.0f}"}),
                  hide_index=True, width="stretch")
     st.caption(f"준수 = 계좌별 하루 매수가 그날 원칙의 최대 이하 (2026-11까지 30만 · 2026-12부터 H안 20만, 지금 원칙 목표 {tgt:,.0f} · 최대 {mx:,.0f}원). "
-               "1주 가격이 하루 목표보다 비싼 날(예산 이월)은 그 계좌의 최근 5거래일 평균으로 채점해요. "
+               "적립 방식은 하루 최대 안에서만 사니 하루 기준으로 채점하고, 1주가 하루 목표보다 비싸서 하루씩 건너뛰며 사는 날만 그 계좌의 최근 5거래일 평균으로 채점해요. "
                "금액은 그날 서울외국환중개 기준환율로 환산했어요. "
                "빨간 줄 = 준수율 80% 미만이거나 계좌 수가 늘어난 달. ✅ 외부 확인: 키움 '해외주식 체결내역'의 일별 매수 금액.")
     st.divider()
@@ -2237,12 +2237,14 @@ def page_ledger() -> None:
                 unit = float(r.get("1회 매수(원)") or plan["buy_target_krw"])
                 stt = core.cycle_status(float(r["보유 수량"] or 0), float(r["평단($)"] or 0), float(r["회차"] or 0), price,
                                         str(r.get("기법") or "①"), float(r.get("예산(원)") or 0), unit, fx)
-                mx_ = next((h["max"] for h in (plan.get("principle_history") or core.PRINCIPLE_HISTORY_DEFAULT)
-                            if float(h["target"]) == unit), plan["buy_max_krw"])          # 그 사이클이 시작된 때의 최대
+                pr_ = next((h for h in (plan.get("principle_history") or core.PRINCIPLE_HISTORY_DEFAULT)
+                            if float(h["target"]) == unit), {"max": plan["buy_max_krw"]})   # 그 사이클이 시작된 때의 원칙
+                mx_ = float(pr_["max"])
                 q = core.buy_qty_for_budget(price, fx, min(unit, mx_), mx_)
                 over = " ⚠️원칙 초과" if unit > mx_ else ""
                 role = roles_.get(str(r["계좌"]), "무한매수") if roles_on else "무한매수"
-                cb = core.carry_buy(price, fx, unit, journal, str(r["계좌"]), now_kst().date())
+                cb = core.carry_buy(price, fx, unit, journal, str(r["계좌"]), now_kst().date(), hard=mx_,
+                                    always=bool(pr_.get("carry")), budget=float(r.get("예산(원)") or 0) or None)
                 todo = ((cb["text"] if cb else f"{q['qty']}주 (≈{q['krw']:,}원){over}") if role in ("무한매수", "새 사이클")
                         else ("회복 · 사지 않음 (단계 정리만)" if role == "회복" else "빈 계좌 · 대기"))
                 rows.append({"계좌": r["계좌"], "역할": role, "기법": r.get("기법"), **stt, "오늘 살 수량": todo})
