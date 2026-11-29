@@ -5111,6 +5111,9 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
     sp = 40 if plan == "A" else splits
     accts = [_PlanAcct(1.0, sp)]
     deposited, pool, wins, peak_n, new_in, hold_q = 1.0, 0.0, 0, 1, 0, 0.0
+    acc_cash, acc_q = (3.0, 0.0) if plan == "I" else (0.0, 0.0)
+    if plan == "I":
+        deposited += 3.0
     q_eq = np.zeros(len(idx))
     if plan in ("D", "G", "H"):
         q_eq = _dca_equity(bp, months, fee)
@@ -5128,6 +5131,11 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
             if q0 > 0 and accts[0].qty == 0 and wins % 2 == 0 and len(extra) < 7:
                 extra.append(_PlanAcct(1.0, sp))
                 deposited += 1.0
+        elif plan == "I":                             # 꺼짐일 때만 매일 조금씩 SOXL 사 모으기(팔지 않음), 예산 3
+            if not onv[i] and acc_cash > 1e-9:
+                spend = min(acc_cash, 3.0 / 150)
+                acc_q += spend * (1 - fee) / px
+                acc_cash -= spend
         elif plan == "H":                             # 추세 켜지면 대기금(최대 2)을 SOXL에 한 번에 → 꺼지면 전부 팔기
             if onv[i] and hold_q == 0:
                 if pool <= 1e-9 and new_in == 0:
@@ -5152,7 +5160,7 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
                     pool += a.close(px, fee)
                 extra = []
         peak_n = max(peak_n, 1 + len(extra) + (extra_max if hold_q > 0 else 0))
-        eq[i] = sum(a.value(px) for a in accts + extra) + pool + q_eq[i] + hold_q * px
+        eq[i] = sum(a.value(px) for a in accts + extra) + pool + q_eq[i] + hold_q * px + acc_cash + acc_q * px
         dep[i] = deposited
     net = eq - dep
     ratio = eq / dep
