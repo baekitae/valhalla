@@ -2237,10 +2237,12 @@ def page_ledger() -> None:
                 unit = float(r.get("1회 매수(원)") or plan["buy_target_krw"])
                 stt = core.cycle_status(float(r["보유 수량"] or 0), float(r["평단($)"] or 0), float(r["회차"] or 0), price,
                                         str(r.get("기법") or "①"), float(r.get("예산(원)") or 0), unit, fx)
-                q = core.buy_qty_for_budget(price, fx, min(unit, plan["buy_max_krw"]), plan["buy_max_krw"])
-                over = " ⚠️원칙 초과" if unit > plan["buy_max_krw"] else ""
+                mx_ = next((h["max"] for h in (plan.get("principle_history") or core.PRINCIPLE_HISTORY_DEFAULT)
+                            if float(h["target"]) == unit), plan["buy_max_krw"])          # 그 사이클이 시작된 때의 최대
+                q = core.buy_qty_for_budget(price, fx, min(unit, mx_), mx_)
+                over = " ⚠️원칙 초과" if unit > mx_ else ""
                 role = roles_.get(str(r["계좌"]), "무한매수") if roles_on else "무한매수"
-                cb = core.carry_buy(price, fx, float(plan["buy_target_krw"]), journal, str(r["계좌"]), now_kst().date())
+                cb = core.carry_buy(price, fx, unit, journal, str(r["계좌"]), now_kst().date())
                 todo = ((cb["text"] if cb else f"{q['qty']}주 (≈{q['krw']:,}원){over}") if role in ("무한매수", "새 사이클")
                         else ("회복 · 사지 않음 (단계 정리만)" if role == "회복" else "빈 계좌 · 대기"))
                 rows.append({"계좌": r["계좌"], "역할": role, "기법": r.get("기법"), **stt, "오늘 살 수량": todo})
