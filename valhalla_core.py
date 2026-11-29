@@ -4374,3 +4374,128 @@ def harvest_window_task(now: pd.Timestamp, window: dict | None = None, done: boo
     left = (dl - today).days
     return ("warn", f"🔴 12월 손실 실현 데드라인 D-{left} ({dl:%m/%d}) · 1차 기간이 지났어요. 정규장 지정가로, 늦어도 {dl:%m/%d}까지 실행하세요 "
                     "(키움 '연내 최종 매매일' 공지 확인).")
+
+
+# ==========================================================================
+# 27. 세금 검증: 서울외국환중개 기준환율 · 결제일 · 선입선출/이동평균
+#     소득세법 시행령 제178조의5 — 취득·양도가액은 각각 결제일(양도일·취득일) 기준환율로 원화 환산.
+#     키움 거래내역의 '거래일자'는 국내 결제일(미국 체결 다음 영업일, T+1)이에요.
+# ==========================================================================
+FX_STD_TABLE = "valhalla_fx_std"
+VERDICT_TABLE = "valhalla_verdict_log"
+SMBS_URL = "http://www.smbs.biz/ExRate/StdExRate_xml.jsp?arr_value=USD_{start}_{end}"
+
+
+def parse_smbs_xml(text: str) -> pd.Series:
+    """서울외국환중개 기준환율 XML(<set label='26.07.27' value='1,480.50'/>) → 날짜별 원/달러."""
+    import re
+    out = {}
+    for lab, val in re.findall(r"label=['\"]([^'\"]+)['\"][^>]*value=['\"]([^'\"]+)['\"]", text or ""):
+        lab = lab.strip()
+        parts = re.split(r"[.\-/]", lab)
+        if len(parts) != 3:
+            continue
+        y, m, d = parts
+        y = int(y) + 2000 if len(y) == 2 else int(y)
+        try:
+            out[pd.Timestamp(year=y, month=int(m), day=int(d))] = float(val.replace(",", ""))
+        except ValueError:
+            continue
+    return pd.Series(out, dtype=float).sort_index()
+
+
+def fx_on(fx: pd.Series, day) -> float:
+    """그날 기준환율. 고시가 없는 날(휴일)은 직전 고시."""
+    if fx is None or len(fx) == 0:
+        return np.nan
+    i = fx.index.searchsorted(pd.Timestamp(day), side="right") - 1
+    return float(fx.iloc[max(i, 0)])
+
+
+def tax_ledger(journal: pd.DataFrame, fx: pd.Series, method: str = "fifo", fee_rate: float = 0.0):
+    """세금 기준 장부. method = 'fifo'(선입선출) 또는 'avg'(이동평균).
+
+    날짜 = 결제일(키움 거래내역 거래일자). 취득가액 = 수량×단가×취득 결제일 기준환율 (+수수료),
+    양도가액 = 수량×단가×양도 결제일 기준환율 (−수수료). fee_rate = 거래대금 대비 수수료(필요경비).
+    돌려주는 것: (sells DataFrame, lots DataFrame[Account, Ticker, Qty, CostUSD, CostKRW])."""
+    sells, left = [], []
+    if journal is None or journal.empty:
+        return pd.DataFrame(), pd.DataFrame(columns=["Account", "Ticker", "Qty", "CostUSD", "CostKRW"])
+    fxs = fx.dropna().sort_index() if fx is not None else pd.Series(dtype=float)
+    for (acc, tk), g in journal.groupby(["Account", "Ticker"]):
+        lots = []                                   # [qty, usd/주, krw/주]
+        for r in sort_trades(g).itertuples(index=False):
+            q, pr = float(r.Qty), float(r.Price)
+            if not (q > 0 and pr > 0):
+                continue
+            k = fx_on(fxs, r.Date)
+            if r.Action == "Buy":
+                lots.append([q, pr, pr * k * (1 + fee_rate)])
+                if method == "avg" and len(lots) > 1:
+                    tq = sum(l[0] for l in lots)
+                    lots = [[tq, sum(l[0] * l[1] for l in lots) / tq, sum(l[0] * l[2] for l in lots) / tq]]
+                continue
+            if r.Action != "Sell":
+                continue
+            need, cost_k, cost_u, used = q, 0.0, 0.0, 0.0
+            while need > 1e-9 and lots:
+                take = min(need, lots[0][0])
+                cost_k += take * lots[0][2]
+                cost_u += take * lots[0][1]
+                lots[0][0] -= take
+                need -= take
+                used += take
+                if lots[0][0] <= 1e-9:
+                    lots.pop(0)
+            proceeds = used * pr * k * (1 - fee_rate)
+            sells.append({"Date": str(r.Date)[:10], "Account": str(acc), "Ticker": tk, "Qty": used, "Price": pr,
+                          "FX": k, "양도가액": proceeds, "취득가액": cost_k, "손익": proceeds - cost_k,
+                          "손익USD": used * pr - cost_u, "누락수량": round(need, 6)})
+        for l in lots:
+            if l[0] > 1e-9:
+                left.append({"Account": str(acc), "Ticker": tk, "Qty": l[0], "CostUSD": l[1], "CostKRW": l[2]})
+    return pd.DataFrame(sells), pd.DataFrame(left, columns=["Account", "Ticker", "Qty", "CostUSD", "CostKRW"])
+
+
+def tax_year_summary(sells: pd.DataFrame, year: int) -> dict:
+    if sells is None or sells.empty:
+        return {"gain": 0.0, "by_account": pd.DataFrame(), "missing": 0.0}
+    s = sells[sells["Date"].str[:4] == str(year)]
+    by = s.groupby(["Account"], as_index=False)[["양도가액", "취득가액", "손익"]].sum()
+    return {"gain": float(s["손익"].sum()), "by_account": by, "missing": float(s["누락수량"].sum())}
+
+
+def harvest_fifo(loss_krw: float, lots: pd.DataFrame, price: float, fx_sell: float, ticker: str = "SOXL",
+                 fee_rate: float = 0.0, keep_order: list | None = None) -> pd.DataFrame:
+    """선입선출일 때 계좌별로 팔면 생기는 손실: 계좌의 '가장 오래된 묶음'부터 팔려요.
+    손실이 큰 계좌부터 통째로, 모자라면 다음 계좌에서 일부. [계좌, 팔 주식, 확정 손실, 들어오는 돈]."""
+    l = lots[(lots["Ticker"] == ticker)].copy()
+    if l.empty or not loss_krw:
+        return pd.DataFrame()
+    per_sh = price * fx_sell * (1 - fee_rate)
+    accs = []
+    for acc, g in l.groupby("Account", sort=False):
+        qty = int(np.floor(g["Qty"].sum() + 1e-9))
+        full = float((g["CostKRW"] * g["Qty"]).sum()) - g["Qty"].sum() * per_sh
+        accs.append((acc, qty, full, g))
+    accs.sort(key=lambda a: -a[2] / max(a[1], 1))
+    need, rows = float(loss_krw), []
+    for acc, qty, full, g in accs:
+        if need <= 0:
+            break
+        if full <= need:
+            rows.append({"계좌": acc, "방식": "통째로", "팔 주식": qty, "확정 손실(원)": round(full),
+                         "들어오는 돈(원)": round(qty * per_sh)})
+            need -= full
+            continue
+        got, n = 0.0, 0                              # 오래된 묶음부터 한 주씩
+        for lot in g.itertuples(index=False):
+            for _ in range(int(np.floor(lot.Qty + 1e-9))):
+                if got >= need:
+                    break
+                got += lot.CostKRW - per_sh
+                n += 1
+        rows.append({"계좌": acc, "방식": "일부", "팔 주식": n, "확정 손실(원)": round(got),
+                     "들어오는 돈(원)": round(n * per_sh)})
+        need -= got
+    return pd.DataFrame(rows)

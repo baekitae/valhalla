@@ -1,0 +1,24 @@
+name: 세금 기준환율 수집 (서울외국환중개)
+
+on:
+  schedule:
+    # 한국 시간 평일 12:10 (기준환율 고시 뒤) = UTC 03:10
+    - cron: "10 3 * * 1-5"
+  workflow_dispatch: {}
+
+jobs:
+  fx:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install pandas numpy yfinance supabase
+      - name: 기준환율 저장 · 날짜 검증
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: python jobs/fx_std.py
