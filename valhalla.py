@@ -1189,9 +1189,12 @@ def kiwoom_cycles(plan: dict, journal: pd.DataFrame) -> pd.DataFrame:
         for acc, g in journal[journal["Ticker"] == "SOXL"].groupby("Account"):
             pos = core.compute_position(g)
             if pos.qty > 0:
-                rows.append({"계좌": str(acc), "기법": "①", "보유 수량": round(pos.qty, 4), "평단($)": round(pos.avg, 2),
-                             "회차": pos.buy_count, "예산(원)": 10_000_000,
-                             "1회 매수(원)": plan.get("buy_target_krw", core.DEFAULT_PRINCIPLES["buy_target_krw"])})
+                sells = g[g["Action"] == "Sell"]["Date"]
+                start = str(sells.max()) if len(sells) else str(g["Date"].min())
+                pr = core.principle_on(start, plan.get("principle_history"))      # 사이클을 시작한 때의 원칙
+                rows.append({"계좌": str(acc), "기법": "⑥" if pr.get("splits") == 60 else "①", "보유 수량": round(pos.qty, 4),
+                             "평단($)": round(pos.avg, 2), "회차": pos.buy_count, "예산(원)": 10_000_000,
+                             "1회 매수(원)": pr["target"]})
     return pd.DataFrame(rows, columns=cols)
 
 
