@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.30-23"
+REQUIRED_CORE_VERSION = "2026.11.30-24"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -1665,6 +1665,9 @@ def render_h_plan(plan: dict, journal: pd.DataFrame, price: float, fx: float) ->
                      column_config={"지금(원)": st.column_config.NumberColumn(format="localized"),
                                     "목표(원)": st.column_config.NumberColumn(format="localized"),
                                     "진행률(%)": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%.0f%%")})
+        with st.expander(f"모의 세트 vs 내 1세트 · 규칙 {core.RULESET_CURRENT['version']}대로만 굴린 4,000만", expanded=False,
+                         icon=":material/compare_arrows:"):
+            render_paper_vs_actual(plan, journal, fx, float(prog["지금(원)"].iloc[-1]))
         with st.expander("H안 금액 고치기 (대기금 · 추세 보유 주식 · QQQ)", expanded=False):
             c = st.columns(4)
             res = c[0].number_input("대기금 현금(원)", 0, 1_000_000_000, int(h["reserve_cash_krw"] or 0), 100_000, key="h_res")
@@ -1952,11 +1955,101 @@ def page_briefing() -> None:
 # ==========================================================================
 # 페이지: 원칙 · 위험 관리
 # ==========================================================================
+def render_ruleset() -> None:
+    """고정 규칙(v2027.1) · 바꿔도 되는 조건 · 장부 기록과 지문 대조."""
+    R = core.RULESET_CURRENT
+    section(f"고정 규칙 {R['version']} · {R['effective']}부터", "결과를 보고 규칙을 고치지 않기 위해 버전을 붙여 고정했어요. "
+            "아래 조건이 아니면 바꾸지 않아요.")
+    rec = {}
+    if backend() == "supabase":
+        try:
+            rr = core._rows(get_supabase().table(core.VERDICT_TABLE).select("*").eq("kind", "ruleset").order("day").execute())
+            rec = next((x for x in rr if x.get("verdict") == R["version"]), {})
+        except Exception as exc:
+            LOGGER.warning("규칙 장부 읽기 실패: %s", exc)
+    fp = core.ruleset_fingerprint(R)
+    same = core.ruleset_matches(rec.get("payload") or {}, R) if rec else None
+    c = st.columns(3)
+    c[0].metric("버전", R["version"], f"{R['effective']}부터", delta_color="off", delta_arrow="off", border=True)
+    c[1].metric("판정 장부 기록", "✅ 있음" if rec else "—", (str(rec.get("recorded_at", ""))[:16] + " 기록") if rec else "기록 없음",
+                delta_color="off", delta_arrow="off", border=True)
+    c[2].metric("코드 규칙 = 장부 규칙", "✅ 같음" if same else ("⚠️ 다름" if same is False else "—"), f"지문 {fp}",
+                delta_color="off", delta_arrow="off", border=True)
+    if same is False:
+        st.warning("코드의 규칙이 장부에 고정한 규칙과 달라요. 바꿨다면 새 버전(v2027.2)으로 기록하고 이유를 남겨야 해요.", icon=":material/warning:")
+    l, r = st.columns([3, 2])
+    with l:
+        st.markdown("**규칙**")
+        for i, x in enumerate(R["rules"], 1):
+            st.markdown(f"{i}. {x}")
+    with r:
+        st.markdown("**바꿔도 되는 조건 (이것뿐)**")
+        for x in R["change_when"]:
+            st.markdown(f"- {x}")
+        st.markdown("**바꾸면 안 되는 이유**")
+        st.markdown(" · ".join(f"~~{x}~~" for x in R["not_reasons"]))
+    if len(core.RULESETS) > 1:
+        with st.expander("이전 버전"):
+            for old in core.RULESETS[:-1]:
+                st.markdown(f"**{old['version']}** ({old['effective']}부터)")
+    st.caption("판정 장부는 지우거나 고칠 수 없어요(DB 트리거). 규칙을 바꾸면 새 버전 줄이 추가되고, 이전 기록은 그대로 남아요.")
+
+
+def render_paper_vs_actual(plan: dict, journal: pd.DataFrame, fx: float, actual_total: float | None) -> None:
+    """모의 세트(규칙대로만) vs 내 1세트."""
+    R = core.RULESET_CURRENT
+    soxl_c, qqq_c, sox_c = load_long("SOXL", "2y", False), load_long("QQQ", "2y", False), load_long("^SOX", "2y", False)
+    if soxl_c is None or qqq_c is None or sox_c is None:
+        st.caption("시세를 불러오지 못했어요.")
+        return
+    std = load_fx_std(backend())
+    start = plan.get("paper_start") or R["effective"]
+    p = core.paper_set(soxl_c["Close"], qqq_c["Close"], sox_c["Close"], std if len(std) else fx, start=start)
+    if p["rows"].empty:
+        st.info(f"모의 세트는 {start} 미국 장 마감 뒤 첫 거래부터 시작해요. 그때부터 규칙({R['version']})대로만 굴린 4,000만이 매일 자동으로 계산돼요.",
+                icon=":material/science:")
+        return
+    rows, acts = p["rows"], p["actions"]
+    last = acts.iloc[-1]
+    m = st.columns(4)
+    m[0].metric("모의 세트 (규칙대로)", f"{p['value_krw']:,.0f}원", f"{p['return'] * 100:+.1f}%", border=True)
+    m[1].metric("내 1세트 (지금)", "—" if actual_total is None else f"{actual_total:,.0f}원", "넣은 돈이 다 차면 수익률 비교",
+                delta_color="off", delta_arrow="off", border=True)
+    m[2].metric("모의 최대 낙폭", f"{p['mdd'] * 100:.1f}%", f"익절 {p['cycles']}번", delta_color="off", delta_arrow="off", border=True)
+    m[3].metric("시작", p["start"], f"{len(rows)}거래일", delta_color="off", delta_arrow="off", border=True)
+    todo = []
+    if last["inf_buy"]:
+        todo.append(f"무한매수 SOXL {int(last['inf_buy'])}주")
+    if last["inf_sell"]:
+        todo.append(f"무한매수 SOXL {int(last['inf_sell'])}주 전량 익절")
+    if last["res_buy"]:
+        todo.append(f"대기금 SOXL {int(last['res_buy'])}주 매수")
+    if last["res_sell"]:
+        todo.append(f"대기금 SOXL {int(last['res_sell'])}주 전부 매도")
+    if last["qqq_buy_krw"]:
+        todo.append(f"QQQ {last['qqq_buy_krw']:,.0f}원")
+    st.caption(f"모의 세트 마지막 거래일({last['day']}) 규칙 행동: " + (" · ".join(todo) if todo else "없음"))
+    st.line_chart(rows[["합계(원)"]], height=200)
+    roles, active = core.account_roles(plan)
+    accs = [a for a, r_ in roles.items() if r_ == "새 사이클"]
+    cmp_ = core.compare_paper_actual(p, journal, accs) if accs else {}
+    if cmp_:
+        st.markdown(f"**규칙대로 샀나요?** 무한매수 계좌({', '.join(accs)}) · 같은 날 {cmp_['match'] * 100:.0f}% · "
+                    f"규칙 {cmp_['paper_buy']:.0f}주 / 실제 {cmp_['actual_buy']:.0f}주")
+        t = cmp_["rows"].copy()
+        t["같음"] = t["같음"].map({True: "✅", False: "❌"})
+        st.dataframe(t.iloc[::-1], hide_index=True, width="stretch")
+        st.caption("실제는 키움 매매 일지 기준이에요. CSV를 올려야 최신 매매가 반영돼요. 날짜는 일지의 매매일 기준이라 하루 차이가 날 수 있어요.")
+    else:
+        st.caption("12월 손절 뒤 '다시 샀음'을 체크하면 '새 사이클' 계좌의 실제 매수와 하루씩 비교해요.")
+
+
 def page_principles() -> None:
     page_header("PRINCIPLES & RISK", "원칙 · 위험 관리", "나의 투자 원칙과 지키고 있는지 점검 · 키움+토스 전체 위험",
                 [("재기를 위한 안전장치", GOLD)])
     plan = {**core.DEFAULT_PRINCIPLES, **load_settings(core.SETTINGS_KEY_PLAN, backend())}
     fx = fetch_usdkrw() or 1350.0
+    render_ruleset()
     section("나의 투자 원칙")
     c = st.columns([1, 1, 2])
     tgt = c[0].number_input("무한매수 하루 매수 목표 (원)", 50_000, 2_000_000, int(plan["buy_target_krw"]), 10_000, key="pp_t")

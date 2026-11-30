@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.30-23"
+CORE_VERSION = "2026.11.30-24"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -5504,6 +5504,171 @@ def trend_state(sox_close: pd.Series, fast: int = 50, slow: int = 200) -> dict:
     return {"on": on, "changed": changed, "since": str(pd.Timestamp(since).date()), "date": str(c.index[-1].date()),
             "close": last, "ma200": m_s, "ma50": m_f, "gap200": (last / m_s - 1) * 100, "need": need,
             "on_share_1y": float(st.iloc[-252:].mean())}
+
+
+# ==========================================================================
+# 37. 규칙 버전 · 모의 세트 (규칙대로만 굴리는 4,000만) · 실제와 비교
+# ==========================================================================
+RULESETS = [
+    {"version": "v2027.1", "effective": "2026-12-01",
+     "rules": [
+         "세트 1개 = 4,000만: SOXL 무한매수 1,000만 + QQQ 1,000만 + 대기금 2,000만",
+         "무한매수: 60분할 · 하루 목표 17만 원 · 하루 최대 20만 원 · 적립 방식(매일 17만 원씩 쌓아 살 수 있는 만큼, 5일치까지)",
+         "1주가 10만~20만 원이라 하루 최대로 목표에 못 미치면, 적립금으로 1주 더(2주) 허용 · 그날은 최근 5거래일 평균 20만 원 이하로 판정",
+         "무한매수 익절: 평단 +10%에 전량 매도 → 다음 거래일 새 사이클 · 이익은 QQQ로",
+         "QQQ: 1,000만을 24개월에 나눠 매달 첫 거래일에 사고 계속 보유",
+         "대기금: 반도체 지수 종가 > 200일선 그리고 50일선 > 200일선이면 켜짐 → 다음 거래일 SOXL 한 번에 매수 · 종가 < 200일선이면 꺼짐 → 전부 매도",
+         "세트 늘리기: 다음 세트는 앞 세트 무한매수 30회차쯤 시작 · 늘릴 때 금(UGL 2배·금 신호)을 섞음 · 섞는 모양은 시작할 때 발굴 결과로 정함",
+     ],
+     "change_when": [
+         "계산 오류나 데이터 오류가 발견됐을 때",
+         "상품에 문제가 생겼을 때 (상장폐지 · 배수 변경 · 거래 정지)",
+         "규칙을 정한 뒤 쌓인 실제 기록(모의 세트)이 과거 시뮬레이션 범위를 확실히 벗어났을 때 — 1년 실적이 과거 나쁜 5% 구간보다 나쁠 때 따져 봄",
+         "정기 점검은 1년에 한 번, 12월 손실 확정이 끝난 뒤에만",
+     ],
+     "not_reasons": ["요즘 장이 이상해서", "이번엔 다를 것 같아서", "최근 몇 달 손실이 나서", "다른 사람이 더 벌어서"],
+     "params": {"set_krw": 40_000_000, "inf_krw": 10_000_000, "qqq_krw": 10_000_000, "reserve_krw": 20_000_000,
+                "splits": 60, "target_krw": 170_000, "max_krw": 200_000, "take": 0.10, "carry_days": 5,
+                "qqq_months": 24, "trend_fast": 50, "trend_slow": 200}},
+]
+RULESET_CURRENT = RULESETS[-1]
+PAPER_KEY = "paper_set"
+
+
+def ruleset_fingerprint(R: dict | None = None) -> str:
+    """규칙 내용 지문 — 판정 장부(kind='ruleset')에 남긴 값과 같으면 코드 규칙이 고정 그대로라는 뜻."""
+    import hashlib
+    import json as _json
+    R = R or RULESET_CURRENT
+    s = _json.dumps({"rules": R["rules"], "change_when": R["change_when"], "not_reasons": R["not_reasons"], "params": R["params"]},
+                    ensure_ascii=False)
+    return hashlib.sha256((s + "\n").encode()).hexdigest()[:16]     # 장부 기록 때와 같은 방식(끝 줄바꿈 포함)
+
+
+def ruleset_matches(payload: dict, R: dict | None = None) -> bool:
+    """장부에 고정한 규칙 내용과 코드 규칙이 글자까지 같은지."""
+    R = R or RULESET_CURRENT
+    return bool(payload) and all(payload.get(k) == R[k] for k in ("rules", "change_when", "not_reasons")) and \
+        {k: float(v) for k, v in (payload.get("params") or {}).items()} == {k: float(v) for k, v in R["params"].items()}
+
+
+def paper_set(soxl: pd.Series, qqq: pd.Series, sox: pd.Series, fx, start: str | None = None, rules: dict | None = None,
+              fee: float = 0.0025, fx_cost: float = 0.002) -> dict:
+    """모의 세트: 규칙(v2027.1)대로만, 실제 종가로 start부터 매일 굴림 (원화 · 정수 주식).
+    4,000만을 시작일에 넣은 것으로 계산(안 쓴 돈은 현금). 행동은 그날 종가에 체결(추세 신호는 전날 종가 기준)."""
+    R = (rules or RULESET_CURRENT)
+    P = R["params"]
+    start = pd.Timestamp(start or R["effective"])
+    on_all = trend_signal(sox, P["trend_fast"], P["trend_slow"])
+    idx = soxl.dropna().index.intersection(qqq.dropna().index)
+    idx = idx[idx >= start]
+    if len(idx) == 0:
+        return {"rows": pd.DataFrame(), "actions": pd.DataFrame(), "start": str(start.date())}
+    fxs = fx.reindex(idx, method="ffill").bfill() if isinstance(fx, pd.Series) else pd.Series(float(fx), index=idx)
+    tgt, hard, budget = P["target_krw"], P["max_krw"], P["inf_krw"]
+    inf_cash, inf_q, inf_cost_usd, inf_cost_krw, bal, spent = float(budget), 0, 0.0, 0.0, 0.0, 0.0
+    recent: list = []                                   # 최근 매수 원화 (5거래일)
+    qqq_cash, qqq_q, months_done, last_month = float(P["qqq_krw"]), 0.0, 0, None
+    res_cash, res_q, res_cost = float(P["reserve_krw"]), 0, 0.0
+    cycles, profit_to_qqq, realized = 0, 0.0, 0.0
+    rows, acts = [], []
+    for d in idx:
+        px, qx, f = float(soxl[d]), float(qqq[d]), float(fxs[d])
+        buy_px = px * f * (1 + fx_cost)
+        a = {"day": str(d.date()), "inf_buy": 0, "inf_sell": 0, "res_buy": 0, "res_sell": 0, "qqq_buy_krw": 0.0}
+        # 1) 무한매수 익절
+        if inf_q > 0 and px >= inf_cost_usd / inf_q * (1 + P["take"]):
+            proceeds = inf_q * px * (1 - fee) * f * (1 - fx_cost)
+            gain = proceeds - inf_cost_krw
+            a["inf_sell"] = inf_q
+            realized += gain
+            inf_cash += proceeds - max(gain, 0.0)
+            if gain > 0:
+                qqq_cash += gain
+                profit_to_qqq += gain
+            inf_q, inf_cost_usd, inf_cost_krw, bal, spent, cycles = 0, 0.0, 0.0, 0.0, 0.0, cycles + 1
+            recent = []
+        # 2) 무한매수 매수 (적립 방식)
+        elif spent < budget - 1:
+            bal = min(bal + tgt, P["carry_days"] * tgt)
+            q = int(bal // buy_px)
+            daily_q = int(hard // buy_px) if buy_px <= hard else 1
+            if q > daily_q:
+                if daily_q * buy_px < tgt:
+                    q5 = int(max(0.0, 5 * hard - sum(recent[-4:])) // buy_px)
+                    q = max(daily_q, min(q, daily_q + 1, q5))
+                else:
+                    q = daily_q
+            q = min(q, int(max(0.0, min(inf_cash, budget - spent)) // (buy_px * (1 + fee))))
+            krw = q * buy_px * (1 + fee)
+            if q > 0:
+                inf_q += q
+                inf_cost_usd += q * px * (1 + fee)
+                inf_cost_krw += krw
+                inf_cash -= krw
+                spent += krw
+                bal -= q * buy_px
+                a["inf_buy"] = q
+            recent.append(krw)
+        # 3) QQQ: 매달 첫 거래일 1/24 + 무한매수 이익
+        m = (d.year, d.month)
+        if m != last_month and months_done < P["qqq_months"]:
+            last_month = m
+            months_done += 1
+            spend = min(qqq_cash, P["qqq_krw"] / P["qqq_months"] + profit_to_qqq)
+            profit_to_qqq = 0.0
+        elif profit_to_qqq > 0:
+            spend, profit_to_qqq = min(qqq_cash, profit_to_qqq), 0.0
+        else:
+            spend = 0.0
+        if spend > 0:
+            qqq_q += spend * (1 - fee) / (qx * f * (1 + fx_cost))
+            qqq_cash -= spend
+            a["qqq_buy_krw"] = round(spend)
+        # 4) 대기금 (추세)
+        on = bool(on_all.get(d, False)) if hasattr(on_all, "get") else False
+        if on and res_q == 0 and res_cash > buy_px:
+            q = int(res_cash // (buy_px * (1 + fee)))
+            res_q, res_cost = q, q * buy_px * (1 + fee)
+            res_cash -= res_cost
+            a["res_buy"] = q
+        elif not on and res_q > 0:
+            proceeds = res_q * px * (1 - fee) * f * (1 - fx_cost)
+            realized += proceeds - res_cost
+            res_cash += proceeds
+            a["res_sell"] = res_q
+            res_q, res_cost = 0, 0.0
+        inf_v = inf_cash + inf_q * px * f
+        qqq_v = qqq_cash + qqq_q * qx * f
+        res_v = res_cash + res_q * px * f
+        tot = inf_v + qqq_v + res_v
+        rows.append({"day": d, "무한매수(원)": round(inf_v), "QQQ(원)": round(qqq_v), "대기금(원)": round(res_v), "합계(원)": round(tot),
+                     "수익률(%)": (tot / P["set_krw"] - 1) * 100, "추세": "켜짐" if on else "꺼짐",
+                     "무한매수 보유(주)": inf_q, "대기금 보유(주)": res_q, "사이클": cycles})
+        acts.append(a)
+    df = pd.DataFrame(rows).set_index("day")
+    return {"rows": df, "actions": pd.DataFrame(acts), "start": str(start.date()), "cycles": cycles, "realized_krw": realized,
+            "value_krw": float(df["합계(원)"].iloc[-1]), "return": float(df["수익률(%)"].iloc[-1] / 100),
+            "mdd": float((df["합계(원)"] / df["합계(원)"].cummax() - 1).min())}
+
+
+def compare_paper_actual(paper: dict, journal: pd.DataFrame, accounts: list, start: str | None = None) -> dict:
+    """모의 세트의 하루 무한매수 수량 vs 실제(새 사이클 계좌) 매수 수량. 매수일 기준(일지 날짜)."""
+    acts = paper.get("actions")
+    if acts is None or acts.empty:
+        return {}
+    j = journal if journal is not None else pd.DataFrame(columns=JOURNAL_COLUMNS)
+    st_ = start or paper.get("start")
+    jj = j[(j["Account"].astype(str).isin([str(a) for a in accounts])) & (j["Ticker"] == "SOXL") & (j["Date"].astype(str) >= st_)]
+    buy = jj[jj["Action"] == "Buy"].groupby(jj["Date"].astype(str).str[:10])["Qty"].sum()
+    sell = jj[jj["Action"] == "Sell"].groupby(jj["Date"].astype(str).str[:10])["Qty"].sum()
+    t = acts[["day", "inf_buy", "inf_sell"]].copy()
+    t["실제 매수"] = t["day"].map(buy).fillna(0).astype(float)
+    t["실제 매도"] = t["day"].map(sell).fillna(0).astype(float)
+    t["같음"] = (t["inf_buy"] == t["실제 매수"]) & ((t["inf_sell"] > 0) == (t["실제 매도"] > 0))
+    t = t.rename(columns={"day": "날짜", "inf_buy": "규칙 매수", "inf_sell": "규칙 매도"})
+    return {"rows": t, "match": float(t["같음"].mean()) if len(t) else None, "days": int(len(t)),
+            "actual_buy": float(t["실제 매수"].sum()), "paper_buy": float(t["규칙 매수"].sum())}
 
 
 JOURNAL_SYNC_KEY = "journal_synced"

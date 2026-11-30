@@ -944,3 +944,33 @@ def test_after_tax_krw():
     s = core.synth_leveraged(u, 3, 0.0095, 0.02)
     k = core.sim_plan(s, q, "H", core.trend_signal(u), keep=True)
     assert k["realized"][-1] != 0
+
+
+def test_paper_set_rules():
+    idx = pd.bdate_range("2026-06-01", "2027-06-30")
+    rng = np.random.default_rng(21)
+    soxl = pd.Series(40 * np.cumprod(1 + rng.normal(0.002, 0.04, len(idx))), idx)
+    qqq = pd.Series(500 * np.cumprod(1 + rng.normal(0.0005, 0.01, len(idx))), idx)
+    sox = pd.Series(9000 * np.cumprod(1 + rng.normal(0.0007, 0.013, len(idx))), idx)
+    p = core.paper_set(soxl, qqq, sox, 1400.0, start="2026-12-01")
+    r, a = p["rows"], p["actions"]
+    assert r.index[0] >= pd.Timestamp("2026-12-01") and abs(r["합계(원)"].iloc[0] - 40_000_000) < 300_000
+    # 무한매수 하루 매수액: 최대 20만 이하 (2주 허용 날 제외는 5일 평균 판정이라 여기선 1주 값 + 20만 이하)
+    px_krw = soxl.reindex(pd.to_datetime(a["day"])).values * 1400 * 1.002
+    krw = a["inf_buy"].values * px_krw
+    assert (krw <= 200_000 + px_krw + 1).all()
+    # QQQ는 달마다 1번(+이익) · 대기금은 추세 따라
+    assert (a["qqq_buy_krw"] > 0).sum() >= 6
+    assert (a["res_buy"] > 0).sum() == (a["res_sell"] > 0).sum() or (a["res_buy"] > 0).sum() == (a["res_sell"] > 0).sum() + 1
+    j = pd.DataFrame([{"Date": a["day"].iloc[0], "Time": "08:00:00", "Account": "9801", "Ticker": "SOXL", "Action": "Buy",
+                       "Qty": int(a["inf_buy"].iloc[0]), "Price": 40, "Format": "3row"}])
+    c = core.compare_paper_actual(p, j, ["9801"])
+    assert c["rows"]["같음"].iloc[0] and c["days"] == len(a)
+
+
+def test_ruleset_fixed():
+    R = core.RULESET_CURRENT
+    assert R["version"] == "v2027.1" and R["effective"] == "2026-12-01"
+    assert core.ruleset_fingerprint() == "f9774274fb5059f3"     # 판정 장부에 고정한 지문 — 규칙을 바꾸면 새 버전으로
+    payload = {k: R[k] for k in ("rules", "change_when", "not_reasons", "params")}
+    assert core.ruleset_matches(payload) and not core.ruleset_matches({**payload, "rules": R["rules"][:-1]})
