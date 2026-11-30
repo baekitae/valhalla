@@ -1,0 +1,26 @@
+name: 세트 후보 발굴
+
+on:
+  schedule:
+    - cron: "40 2 1 * *"
+  push:
+    branches: [main]
+    paths: ["jobs/set_scout.py"]
+  workflow_dispatch: {}
+
+jobs:
+  scout:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install pandas numpy yfinance supabase
+      - env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        working-directory: jobs
+        run: python set_scout.py

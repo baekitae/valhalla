@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.30-15"
+CORE_VERSION = "2026.11.30-16"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -5076,6 +5076,33 @@ def sim_combo(lev_price: pd.Series, base_price: pd.Series, mode: str = "fixed", 
 # ==========================================================================
 TREND_KEY = "stress_trend"
 SECOND_KEY = "stress_second"
+SCOUT_KEY = "set_scout"
+# 세트 후보 발굴 목록: 이름 → (기초 야후 코드, 실제 ETF, 배수, 연 비용, 분류)
+SCOUT_UNIVERSE = {
+    "SOXL 반도체 3배": ("^SOX", "SOXL", 3, 0.0095, "반도체"),
+    "TQQQ 나스닥100 3배": ("QQQ", "TQQQ", 3, 0.0086, "대형 기술"),
+    "TECL 기술주 3배": ("XLK", "TECL", 3, 0.0095, "대형 기술"),
+    "UPRO S&P500 3배": ("SPY", "UPRO", 3, 0.0091, "미국 전체"),
+    "TNA 소형주 3배": ("IWM", "TNA", 3, 0.0108, "소형주"),
+    "FAS 금융 3배": ("XLF", "FAS", 3, 0.0089, "금융"),
+    "DPST 지방은행 3배": ("KRE", "DPST", 3, 0.0090, "금융"),
+    "CURE 헬스케어 3배": ("XLV", "CURE", 3, 0.0093, "헬스케어"),
+    "LABU 바이오 3배": ("XBI", "LABU", 3, 0.0095, "헬스케어"),
+    "DRN 부동산 3배": ("IYR", "DRN", 3, 0.0099, "부동산"),
+    "NAIL 주택건설 3배": ("ITB", "NAIL", 3, 0.0095, "부동산"),
+    "UTSL 유틸리티 3배": ("XLU", "UTSL", 3, 0.0095, "유틸리티"),
+    "DFEN 방산 3배": ("ITA", "DFEN", 3, 0.0095, "방산"),
+    "NUGT 금광주 2배": ("GDX", "NUGT", 2, 0.0095, "금"),
+    "UGL 금 2배": ("GLD", "UGL", 2, 0.0095, "금"),
+    "AGQ 은 2배": ("SLV", "AGQ", 2, 0.0095, "원자재"),
+    "ERX 에너지 2배": ("XLE", "ERX", 2, 0.0095, "에너지"),
+    "UCO 원유 2배": ("USO", "UCO", 2, 0.0095, "원자재"),
+    "TMF 미국 장기국채 3배": ("TLT", "TMF", 3, 0.0091, "채권"),
+    "YINN 중국 3배": ("FXI", "YINN", 3, 0.0136, "해외"),
+    "EDC 신흥국 3배": ("EEM", "EDC", 3, 0.0108, "해외"),
+}
+# 기준: SOXL과 상관 < 0.7 · 하루 거래대금 ≥ 2,000만 달러 · (두 번째 세트로) 나쁜 5% 손실이 SOXL보다 얕고 순이익 중간 ≥ SOXL의 70%
+SCOUT_RULES = {"corr_max": 0.7, "dollar_vol_min": 20_000_000, "net_keep": 0.7}
 # 두 번째 세트 후보: 표시 이름 → (기초지수/ETF 야후 코드, 실제 레버리지 ETF, 비용, 설명)
 SECOND_SET_CANDIDATES = {
     "SOXL 한 세트 더 (같은 것 두 번)": ("^SOX", "SOXL", 0.0095, "반도체 3배"),
@@ -5134,7 +5161,7 @@ class _PlanAcct:
 
 def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = None, splits: int = 60,
              target: float = 0.10, fee: float = 0.0025, extra_max: int = 2, months: int = 24, keep: bool = False,
-             reserve_days: int = 1) -> dict:
+             reserve_days: int = 1, reserve: pd.Series | None = None) -> dict:
     """plan: 'A' = 40분할 1계좌 + 익절 2번마다 새 돈 1로 계좌 추가(최대 8)
              'D' = 60분할 SOXL 1계좌(고정) + QQQ 1 적립
              'G' = D + 추세 켜짐이면 SOXL 계좌를 새로 최대 extra_max개 더(1씩), 꺼지면 그 계좌를 정리해 대기금으로.
@@ -5143,6 +5170,7 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
     if len(idx) < 30:
         return {}
     lp, bp = lev.reindex(idx).values, base.reindex(idx)
+    rp = reserve.reindex(idx).ffill().bfill().values if reserve is not None else lp   # 대기금 종목 (기본 = 무한매수와 같은 종목)
     onv = on.reindex(idx).fillna(False).values if on is not None else np.zeros(len(idx), bool)
     sp = 40 if plan == "A" else splits
     accts = [_PlanAcct(1.0, sp)]
@@ -5201,12 +5229,12 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
                     if tranche <= 0:
                         tranche = pool / max(1, reserve_days)
                     spend = min(pool, tranche)
-                    hold_q += spend * (1 - fee) / px
+                    hold_q += spend * (1 - fee) / rp[i]
                     pool -= spend
             else:
                 tranche = 0.0
                 if hold_q > 0:
-                    pool += hold_q * px * (1 - fee)
+                    pool += hold_q * rp[i] * (1 - fee)
                     hold_q = 0.0
         elif plan == "G":
             if onv[i] and len(extra) < extra_max:
@@ -5223,7 +5251,7 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
                     pool += a.close(px, fee)
                 extra = []
         peak_n = max(peak_n, 1 + len(extra) + (extra_max if hold_q > 0 else 0))
-        eq[i] = sum(a.value(px) for a in accts + extra) + pool + q_eq[i] + hold_q * px + acc_cash + acc_q * px + h_cash
+        eq[i] = sum(a.value(px) for a in accts + extra) + pool + q_eq[i] + hold_q * (rp[i] if plan == "H" else px) + acc_cash + acc_q * px + h_cash
         dep[i] = deposited
     net = eq - dep
     ratio = eq / dep
@@ -5251,6 +5279,8 @@ def sim_multi_sets(base: pd.Series, sets: list, plan: str = "H", at: int = 30) -
     idx = base.dropna().index
     for x in sets:
         idx = idx.intersection(x["lev"].dropna().index)
+        if x.get("reserve") is not None:
+            idx = idx.intersection(x["reserve"].dropna().index)
     if len(idx) < 60:
         return {}
     starts, eq, dep, nets = [], np.zeros(len(idx)), np.zeros(len(idx)), []
@@ -5265,7 +5295,9 @@ def sim_multi_sets(base: pd.Series, sets: list, plan: str = "H", at: int = 30) -
         if len(idx) - k < 30:
             return {}
         starts.append(k)
-        r = sim_plan(x["lev"].reindex(idx[k:]), base.reindex(idx[k:]), plan, x["on"], keep=True, reserve_days=x.get("reserve_days", 1))
+        rv = x.get("reserve")
+        r = sim_plan(x["lev"].reindex(idx[k:]), base.reindex(idx[k:]), plan, x["on"], keep=True, reserve_days=x.get("reserve_days", 1),
+                     reserve=rv.reindex(idx[k:]) if rv is not None else None)
         if not r:
             return {}
         eq[k:] += r["eq"]

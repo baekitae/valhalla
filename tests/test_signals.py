@@ -839,3 +839,18 @@ def test_multi_sets_matches_two_sets():
     m3 = core.sim_multi_sets(q.iloc[:504], [{"lev": s, "on": on}, {"lev": s, "on": on, "stagger": True},
                                             {"lev": s, "on": on, "stagger": True}])
     assert m3["deposited"] == 12 and m3["starts"][2] > m3["starts"][1] > 0
+
+
+def test_reserve_instrument():
+    idx = pd.bdate_range("2001-01-01", periods=600)
+    rng = np.random.default_rng(11)
+    u = pd.Series(np.cumprod(1 + rng.normal(0.0005, 0.02, 600)), idx)
+    g = pd.Series(np.cumprod(1 + rng.normal(0.0003, 0.01, 600)), idx)
+    q = pd.Series(np.cumprod(1 + rng.normal(0.0004, 0.01, 600)), idx)
+    s = core.synth_leveraged(u, 3, 0.0095, 0.02)
+    on = core.trend_signal(u)
+    same = core.sim_plan(s, q, "H", on)
+    expl = core.sim_plan(s, q, "H", on, reserve=s)
+    assert abs(same["net"] - expl["net"]) < 1e-12
+    other = core.sim_plan(s, q, "H", core.trend_signal(g), reserve=core.synth_leveraged(g, 2, 0.0095, 0.02))
+    assert other["deposited"] == same["deposited"] and other["net"] != same["net"]

@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.30-15"
+REQUIRED_CORE_VERSION = "2026.11.30-16"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -4262,6 +4262,61 @@ def render_stress(st_: dict) -> None:
                    "AI 요원은 이 시험에 아직 넣지 않았어요(요원은 실제 SOXL 데이터로만 학습돼 합성 구간 적용이 추정이 돼요).")
 
 
+def render_scout(pct, share) -> None:
+    """세트 후보 발굴 (매달 1일 자동)."""
+    sc = load_settings(core.SCOUT_KEY, backend()) or {}
+    cand = sc.get("candidates") or {}
+    st.markdown("### 세트 후보 발굴 (매달 1일 자동)")
+    if not cand:
+        st.caption("아직 결과가 없어요. GitHub Actions '세트 후보 발굴'을 돌리면 채워져요.")
+        return
+    won = lambda u: "—" if u is None else f"{u * 1000:,.0f}만"
+    usd = lambda v: "—" if v is None else f"${v / 1e6:,.0f}M"
+    st.caption("첫 세트 = SOXL H안. 두 번째 세트는 첫 세트 30회차쯤 시작 + 대기금 20일 분할로 같게 두고 구조만 바꿨어요 "
+               "(a 전부 SOXL · b 무한매수 SOXL + 대기금만 후보 · c 무한매수·대기금 전부 후보). 같은 후보 안에서는 같은 기간이에요.")
+    rows = []
+    for k, x in cand.items():
+        S = {sk: (v.get("summary") or {}) for sk, v in (x.get("structs") or {}).items()}
+        a, b, c = S.get("a", {}), S.get("b", {}), S.get("c", {})
+        ps = x.get("passes") or {}
+        ok = [n for n in ("b", "c") if ps.get(n)] if (x.get("liquid") and x.get("low_corr")) else []
+        rows.append({"후보": k, "분류": x.get("category"), "통과": " · ".join(ok) if ok else "",
+                     "SOXL 상관 (전체/최근2년)": f"{x.get('corr', 0):.2f} / {x.get('corr_recent', 0):.2f}",
+                     "반도체 급락일 상관": f"{x.get('corr_down', 0):.2f}", "하루 거래대금": usd(x.get("dollar_vol")),
+                     "지금 추세": "켜짐" if x.get("trend_on_now") else "꺼짐",
+                     "a 순이익 중간": won(a.get("median_net")), "b 순이익 중간": won(b.get("median_net")), "c 순이익 중간": won(c.get("median_net")),
+                     "a 나쁜 5% 손실": won(a.get("p5_worst_net")), "b 나쁜 5% 손실": won(b.get("p5_worst_net")),
+                     "c 나쁜 5% 손실": won(c.get("p5_worst_net")),
+                     "a 최악": won(a.get("worst_net")), "b 최악": won(b.get("worst_net")), "c 최악": won(c.get("worst_net")),
+                     "비교 시작": x.get("from")})
+    df = pd.DataFrame(rows)
+    df["_o"] = df["통과"].eq("")
+    st.dataframe(df.sort_values(["_o", "후보"]).drop(columns="_o"), hide_index=True, width="stretch")
+    r = sc.get("rules") or core.SCOUT_RULES
+    st.caption(f"통과 = SOXL 상관 < {r['corr_max']} · 하루 거래대금 ≥ ${r['dollar_vol_min'] / 1e6:.0f}M · 그 구조의 나쁜 5% 손실이 a(전부 SOXL)보다 얕고 "
+               f"순이익 중간이 a의 {r['net_keep'] * 100:.0f}% 이상. 금액 = 두 세트 합계 8,000만 기준 순이익(평가 − 넣은 돈).")
+    with st.expander("무한매수 그 자체로는 어느 종목이 맞나 (60분할 +10%, 2년 롤링)"):
+        st.dataframe(pd.DataFrame([{"종목": k, "1년 변동성": f"{x.get('vol', 0) * 100:.0f}%",
+                                    "손실로 끝난 비율": share((x.get("infinite") or {}).get("loss_share")),
+                                    "2년 중간 결과": pct(((x.get("infinite") or {}).get("median_final") or 1) - 1),
+                                    "나쁜 5%": pct(((x.get("infinite") or {}).get("p5_final") or 1) - 1),
+                                    "전멸": share((x.get("infinite") or {}).get("ruin_share")),
+                                    "1년 익절 횟수": f"{(x.get('infinite') or {}).get('cycles_per_year') or 0:.1f}",
+                                    "1,000만당 월평균 실현": f"{((x.get('infinite') or {}).get('realized_per_month') or 0) * 1000:,.0f}만"}
+                                   for k, x in cand.items()]), hide_index=True, width="stretch")
+    with st.expander("위기 구간 · 실제 가격 (2025-03~)"):
+        cr = []
+        for k, x in cand.items():
+            for sk, v in (x.get("structs") or {}).items():
+                for cn, cv in (v.get("crises") or {}).items():
+                    cr.append({"후보·구조": f"{k} · {sk}", "위기": cn, "최대 손실": won(cv.get("worst_net"))})
+        if cr:
+            st.dataframe(pd.DataFrame(cr).pivot(index="후보·구조", columns="위기", values="최대 손실"), width="stretch")
+        st.dataframe(pd.DataFrame([{"후보": k, **{f"실제 {sk}": won(v) for sk, v in (x.get("real") or {}).items()}} for k, x in cand.items()]),
+                     hide_index=True, width="stretch")
+    st.caption(f"계산 {sc.get('run_at', '')}. 2배 상품(금·은·에너지·원유·금광)은 실제 배수(2배)로 합성했어요.")
+
+
 def render_second_set(pct, share) -> None:
     """두 번째 세트(4,000만)를 SOXL로 한 번 더 vs 다른 3배 ETF — 같은 H안 구조, 같은 날 시작."""
     sd = load_settings(core.SECOND_KEY, backend()) or {}
@@ -4364,6 +4419,7 @@ def render_stress_plans(sp: dict) -> None:
                     "⑤ 매달 수익 구조 (QQQ 무한매수)", "⑥ 추세 확인될 때만 키우기 (G·H안)", "⑦ 두 번째 세트 비교"])
     with tabs[6]:
         render_second_set(pct, share)
+        render_scout(pct, share)
     with tabs[5]:
         tr = (load_settings(core.TREND_KEY, backend()) or {}).get("plans") or {}
         if tr:
