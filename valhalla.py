@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.30-20"
+REQUIRED_CORE_VERSION = "2026.11.30-21"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -1548,9 +1548,70 @@ def h_soxl_account_value(plan: dict, journal: pd.DataFrame, price: float, fx: fl
     return stock + cash
 
 
+def render_h_extra_set(plan: dict, extra: list, j: int, sox_state: dict, gold_state: dict, fx: float) -> None:
+    """2세트부터: 대기금 종목·신호별 행동 · 진행률 · 금액 고치기."""
+    x = {**core.h_set_default(j + 2), **extra[j]}
+    sig, tk, inf = x.get("signal", "sox"), x.get("reserve", "SOXL"), x.get("inf", "SOXL")
+    state = gold_state if sig == "gold" else sox_state
+    px = (load_snapshot((tk,)).get(tk) or (np.nan,))[0]
+    inf_px = (load_snapshot((inf,)).get(inf) or (np.nan,))[0]
+    act = core.h_action_set(state, x, px, fx, tk, sig, int(x.get("reserve_days") or 1))
+    (st.warning if act["level"] == "stop" else st.info)(act["text"], icon=":material/trending_up:")
+    prog = core.h_progress(x, inf_px, fx, inf_name=inf, res_name=tk, res_price=px)
+    st.dataframe(prog, hide_index=True, width="stretch",
+                 column_config={"지금(원)": st.column_config.NumberColumn(format="localized"),
+                                "목표(원)": st.column_config.NumberColumn(format="localized"),
+                                "진행률(%)": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%.0f%%")})
+    st.caption(f"대기금 신호 = {core.H_SIGNALS.get(sig, sig)} 200일선 · 대기금 {'한 번에' if int(x.get('reserve_days') or 1) <= 1 else str(x.get('reserve_days')) + '거래일에 나눠'} 사기 · "
+               "2세트부터는 앞 세트 무한매수 30회차쯤 시작이 검증된 규칙이에요(연구실 ⑦).")
+    with st.expander(f"{x['name']} 금액 고치기 · 설정", expanded=False):
+        c = st.columns(4)
+        sx = c[0].number_input(f"{inf} 무한매수 계좌(원)", 0, 1_000_000_000, int(x.get("soxl_acct_krw") or 0), 100_000, key=f"hs_sx_{j}")
+        qq = c[1].number_input("QQQ 평가(원)", 0, 1_000_000_000, int(x.get("qqq_krw") or 0), 100_000, key=f"hs_qq_{j}")
+        rc = c[2].number_input("대기금 현금(원)", 0, 1_000_000_000, int(x.get("reserve_cash_krw") or 0), 100_000, key=f"hs_rc_{j}")
+        hd = c[3].number_input(f"대기금 보유 {tk}(주)", 0, 1_000_000, int(x.get("hold_shares") or 0), 1, key=f"hs_hd_{j}")
+        c2 = st.columns(3)
+        nm = c2[0].text_input("이름", x["name"], key=f"hs_nm_{j}")
+        rd = c2[1].selectbox("대기금 사는 방법", [20, 1], index=0 if int(x.get("reserve_days") or 1) > 1 else 1, key=f"hs_rd_{j}",
+                             format_func=lambda v: "20거래일에 나눠 (검증 추천)" if v > 1 else "한 번에")
+        b = st.columns([1, 1, 3])
+        if b[0].button("저장", key=f"hs_save_{j}") and backend() == "supabase":
+            extra[j] = {**x, "name": nm, "soxl_acct_krw": sx, "qqq_krw": qq, "reserve_cash_krw": rc, "hold_shares": hd, "reserve_days": int(rd)}
+            save_settings(core.SETTINGS_KEY_PLAN, {**plan, core.H_SETS_KEY: extra})
+            flash(f"{nm} 저장했어요.")
+            st.rerun()
+        if b[1].button("세트 지우기", key=f"hs_del_{j}") and backend() == "supabase":
+            save_settings(core.SETTINGS_KEY_PLAN, {**plan, core.H_SETS_KEY: [e for k, e in enumerate(extra) if k != j]})
+            st.rerun()
+        c2[2].caption("금액은 직접 적어 주세요. 대기금으로 사거나 팔면 현금 ↔ 보유 주식을 바꿔 주세요.")
+
+
+def render_h_add_set(plan: dict, extra: list) -> None:
+    n = len(extra) + 2
+    st.markdown(f"**{n}세트 만들기** · 무한매수 1,000만 + QQQ 1,000만 + 대기금 2,000만")
+    sc = (load_settings(core.SCOUT_KEY, backend()) or {}).get("candidates") or {}
+    rk = core.scout_rank(sc) if sc else {}
+    top = [k for k, v in sorted(rk.items(), key=lambda kv: kv[1].get("rank") or 999) if v.get("rank")][:3]
+    if top:
+        st.caption("지금 발굴 순위: " + " · ".join(f"{rk[k]['rank']}위 {k}" for k in top))
+    c = st.columns(3)
+    res = c[0].selectbox("대기금 종목", list(core.H_RESERVE_TICKERS), key="hs_new_res",
+                         format_func=lambda t: {"SOXL": "SOXL (반도체 신호)", "UGL": "UGL 금 2배 (금 신호)"}.get(t, t))
+    rd = c[1].selectbox("대기금 사는 방법", [20, 1], key="hs_new_rd", format_func=lambda v: "20거래일에 나눠 (검증 추천)" if v > 1 else "한 번에")
+    nm = c[2].text_input("이름", f"{n}세트", key="hs_new_nm")
+    st.caption("무한매수는 SOXL로 시작해요. 대기금 신호는 종목에 맞춰 자동(SOXL → 반도체 지수, UGL → 금). "
+               "다른 후보는 발굴에서 계속 1위를 지키면 추가할게요.")
+    if st.button(f"{nm} 추가", key="hs_new_add", type="primary") and backend() == "supabase":
+        new = {**core.h_set_default(n, res), "name": nm, "reserve_days": int(rd)}
+        save_settings(core.SETTINGS_KEY_PLAN, {**plan, core.H_SETS_KEY: extra + [new]})
+        flash(f"{nm}을 만들었어요.")
+        st.rerun()
+
+
 def render_h_plan(plan: dict, journal: pd.DataFrame, price: float, fx: float) -> None:
     """H안: 추세 신호 · 오늘 할 일 · 4,000만 목표 진행률."""
-    section("H안 · 추세 신호 (반도체 지수 200일선)", "SOXL 무한매수 1,000만 + QQQ 1,000만은 늘 굴리고, 대기금 2,000만은 추세가 켜질 때만 SOXL을 한 번에 사서 꺼지면 전부 팔아요.")
+    section("H안 · 추세 신호 · 세트별 관리", "세트마다 무한매수 1,000만 + QQQ 1,000만은 늘 굴리고, 대기금 2,000만은 그 세트 신호(반도체 또는 금)가 켜질 때만 사서 꺼지면 전부 팔아요. "
+            "아래 탭에서 세트별로 따로 관리해요.")
     h = {**core.H_DEFAULT, **(plan.get(core.H_KEY) or {})}
     stt = load_trend_state()
     act = core.h_action(stt, h, price, fx)
@@ -1580,41 +1641,46 @@ def render_h_plan(plan: dict, journal: pd.DataFrame, price: float, fx: float) ->
             else:
                 where = "반도체·금 둘 다 꺼짐 → 대기금은 현금이 맞아요"
             st.caption(f"{where}. 금: {gst['need']}")
-    (st.warning if act["level"] == "stop" else st.info)(act["text"], icon=":material/trending_up:")
-    with st.expander("금 신호 앞으로 검증 · 세 번째 세트 대기금(금 2배) 모의 2,000만", expanded=False, icon=":material/fact_check:"):
-        try:
-            glog = pd.DataFrame(core._rows(get_supabase().table(core.VERDICT_TABLE).select("*").eq("kind", "trend_gold").order("day")
-                                           .limit(2000).execute())) if backend() == "supabase" else pd.DataFrame()
-        except Exception:
-            glog = pd.DataFrame()
-        ugl_c = load_long("UGL", "2y", False)
-        gg = core.grade_trend_log(glog, ugl_c["Close"], kind="trend_gold") if (not glog.empty and ugl_c is not None) else {}
-        if gg:
-            k = st.columns(3)
-            k[0].metric("신호대로 (모의)", f"{gg['paper_krw']:,.0f}원", f"{gg['start']}부터", delta_color="off", delta_arrow="off", border=True)
-            k[1].metric("그냥 보유했다면", f"{gg['hold_krw']:,.0f}원", delta_color="off", delta_arrow="off", border=True)
-            k[2].metric("20일 뒤 맞은 비율", "—" if gg.get("hit") is None else f"{gg['hit'] * 100:.0f}%", delta_color="off", delta_arrow="off", border=True)
-            st.dataframe(gg["rows"], hide_index=True, width="stretch",
-                         column_config={"기록가": st.column_config.NumberColumn(format="$%.2f"),
-                                        "20일 뒤": st.column_config.NumberColumn(format="%+.1f%%")})
-        else:
-            st.caption("매일 장 마감 전(한국 새벽)에 금 신호와 UGL 가격이 판정 장부에 기록돼요. 첫 기록이 쌓이면 여기서 채점돼요.")
-        st.caption("기록은 지울 수도 고칠 수도 없는 판정 장부에 남아요. 반도체 신호와 같은 방식으로 '신호대로 했으면 얼마'를 앞으로 계속 쌓아요.")
-    with st.expander("대기금 돌리기 검증 · 반도체 꺼지면 현금 vs 금 2배", expanded=False, icon=":material/swap_horiz:"):
-        render_rotation_results()
-    auto_soxl = h_soxl_account_value(plan, journal, price, fx)
-    hold_df, _ = load_portfolio(backend())
-    qqq_auto = None
-    if hold_df is not None and not hold_df.empty and (hold_df["ticker"] == "QQQ").any():
-        qsh = float(hold_df.loc[hold_df["ticker"] == "QQQ", "shares"].astype(float).sum())
-        qpx = (load_snapshot(("QQQ",)).get("QQQ") or (np.nan,))[0]
-        if pd.notna(qpx):
-            qqq_auto = qsh * float(qpx) * fx
-    prog = core.h_progress({**h, **({"qqq_krw": qqq_auto} if qqq_auto is not None else {})}, price, fx, auto_soxl)
-    st.dataframe(prog, hide_index=True, width="stretch",
-                 column_config={"지금(원)": st.column_config.NumberColumn(format="localized"),
-                                "목표(원)": st.column_config.NumberColumn(format="localized"),
-                                "진행률(%)": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%.0f%%")})
+    extra = list(plan.get(core.H_SETS_KEY) or [])
+    labels = ["1세트 · SOXL / 대기금 SOXL"] + [f"{x.get('name')} · {x.get('inf', 'SOXL')} / 대기금 {x.get('reserve', 'SOXL')}" for x in extra] + ["＋ 세트 추가"]
+    tabs = st.tabs(labels)
+    with tabs[0]:
+        (st.warning if act["level"] == "stop" else st.info)(act["text"], icon=":material/trending_up:")
+        auto_soxl = h_soxl_account_value(plan, journal, price, fx)
+        hold_df, _ = load_portfolio(backend())
+        qqq_auto = None
+        if hold_df is not None and not hold_df.empty and (hold_df["ticker"] == "QQQ").any():
+            qsh = float(hold_df.loc[hold_df["ticker"] == "QQQ", "shares"].astype(float).sum())
+            qpx = (load_snapshot(("QQQ",)).get("QQQ") or (np.nan,))[0]
+            if pd.notna(qpx):
+                qqq_auto = qsh * float(qpx) * fx
+        prog = core.h_progress({**h, **({"qqq_krw": qqq_auto} if qqq_auto is not None else {})}, price, fx, auto_soxl)
+        st.dataframe(prog, hide_index=True, width="stretch",
+                     column_config={"지금(원)": st.column_config.NumberColumn(format="localized"),
+                                    "목표(원)": st.column_config.NumberColumn(format="localized"),
+                                    "진행률(%)": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%.0f%%")})
+        with st.expander("H안 금액 고치기 (대기금 · 추세 보유 주식 · QQQ)", expanded=False):
+            c = st.columns(4)
+            res = c[0].number_input("대기금 현금(원)", 0, 1_000_000_000, int(h["reserve_cash_krw"] or 0), 100_000, key="h_res")
+            hold = c[1].number_input("추세 보유 SOXL(주)", 0, 100_000, int(h["hold_shares"] or 0), 1, key="h_hold")
+            qqq = c[2].number_input("QQQ 평가(원)", 0, 1_000_000_000, int(qqq_auto if qqq_auto is not None else h["qqq_krw"] or 0), 100_000,
+                                    key="h_qqq", disabled=qqq_auto is not None, help="내 포트폴리오(토스)에 QQQ가 있으면 자동 계산돼요.")
+            sx = c[3].number_input("SOXL 무한매수 계좌(원)", 0, 1_000_000_000, int(auto_soxl if auto_soxl is not None else h["soxl_acct_krw"] or 0),
+                                   100_000, key="h_sx", disabled=auto_soxl is not None,
+                                   help="2027 구조가 켜지면 '새 사이클' 계좌 평가로 자동 계산돼요.")
+            if st.button("H안 저장", key="h_save") and backend() == "supabase":
+                save_settings(core.SETTINGS_KEY_PLAN, {**plan, core.H_KEY: {**h, "reserve_cash_krw": res, "hold_shares": hold, "qqq_krw": qqq,
+                                                                             "soxl_acct_krw": sx}})
+                flash("H안 금액을 저장했어요.")
+                st.rerun()
+            st.caption("대기금으로 SOXL을 사거나 팔면 여기 숫자를 바꿔 주세요(현금 ↔ 주식). 신호는 반도체 지수 종가 기준이라 "
+                       "켜짐/꺼짐이 바뀐 다음 거래일에 행동해요. 시뮬레이션과 같은 규칙이에요(연구실 ⑥).")
+
+    for j, x in enumerate(extra):
+        with tabs[j + 1]:
+            render_h_extra_set(plan, extra, j, stt, gst, fx)
+    with tabs[-1]:
+        render_h_add_set(plan, extra)
     with st.expander("추세 신호 검증 · 과거 + 오늘부터 모의 대기금 2,000만", expanded=False, icon=":material/fact_check:"):
         rg = (load_settings(core.TREND_KEY, backend()) or {}).get("regime") or {}
         if rg:
@@ -1651,23 +1717,27 @@ def render_h_plan(plan: dict, journal: pd.DataFrame, price: float, fx: float) ->
             if gt["trades"]:
                 st.caption("모의 거래: " + " · ".join(f"{d} {k} ${p:.2f}" for d, k, p in gt["trades"]))
         st.caption("기록은 수정할 수 없는 판정 장부(DB 트리거)에 남아요. 돈이 모였을 때 '신호대로 하면 정말 맞았는지'를 이 표로 먼저 확인하세요.")
-    with st.expander("H안 금액 고치기 (대기금 · 추세 보유 주식 · QQQ)", expanded=False):
-        c = st.columns(4)
-        res = c[0].number_input("대기금 현금(원)", 0, 1_000_000_000, int(h["reserve_cash_krw"] or 0), 100_000, key="h_res")
-        hold = c[1].number_input("추세 보유 SOXL(주)", 0, 100_000, int(h["hold_shares"] or 0), 1, key="h_hold")
-        qqq = c[2].number_input("QQQ 평가(원)", 0, 1_000_000_000, int(qqq_auto if qqq_auto is not None else h["qqq_krw"] or 0), 100_000,
-                                key="h_qqq", disabled=qqq_auto is not None, help="내 포트폴리오(토스)에 QQQ가 있으면 자동 계산돼요.")
-        sx = c[3].number_input("SOXL 무한매수 계좌(원)", 0, 1_000_000_000, int(auto_soxl if auto_soxl is not None else h["soxl_acct_krw"] or 0),
-                               100_000, key="h_sx", disabled=auto_soxl is not None,
-                               help="2027 구조가 켜지면 '새 사이클' 계좌 평가로 자동 계산돼요.")
-        if st.button("H안 저장", key="h_save") and backend() == "supabase":
-            save_settings(core.SETTINGS_KEY_PLAN, {**plan, core.H_KEY: {**h, "reserve_cash_krw": res, "hold_shares": hold, "qqq_krw": qqq,
-                                                                         "soxl_acct_krw": sx}})
-            flash("H안 금액을 저장했어요.")
-            st.rerun()
-        st.caption("대기금으로 SOXL을 사거나 팔면 여기 숫자를 바꿔 주세요(현금 ↔ 주식). 신호는 반도체 지수 종가 기준이라 "
-                   "켜짐/꺼짐이 바뀐 다음 거래일에 행동해요. 시뮬레이션과 같은 규칙이에요(연구실 ⑥).")
-
+    with st.expander("금 신호 앞으로 검증 · 세 번째 세트 대기금(금 2배) 모의 2,000만", expanded=False, icon=":material/fact_check:"):
+        try:
+            glog = pd.DataFrame(core._rows(get_supabase().table(core.VERDICT_TABLE).select("*").eq("kind", "trend_gold").order("day")
+                                           .limit(2000).execute())) if backend() == "supabase" else pd.DataFrame()
+        except Exception:
+            glog = pd.DataFrame()
+        ugl_c = load_long("UGL", "2y", False)
+        gg = core.grade_trend_log(glog, ugl_c["Close"], kind="trend_gold") if (not glog.empty and ugl_c is not None) else {}
+        if gg:
+            k = st.columns(3)
+            k[0].metric("신호대로 (모의)", f"{gg['paper_krw']:,.0f}원", f"{gg['start']}부터", delta_color="off", delta_arrow="off", border=True)
+            k[1].metric("그냥 보유했다면", f"{gg['hold_krw']:,.0f}원", delta_color="off", delta_arrow="off", border=True)
+            k[2].metric("20일 뒤 맞은 비율", "—" if gg.get("hit") is None else f"{gg['hit'] * 100:.0f}%", delta_color="off", delta_arrow="off", border=True)
+            st.dataframe(gg["rows"], hide_index=True, width="stretch",
+                         column_config={"기록가": st.column_config.NumberColumn(format="$%.2f"),
+                                        "20일 뒤": st.column_config.NumberColumn(format="%+.1f%%")})
+        else:
+            st.caption("매일 장 마감 전(한국 새벽)에 금 신호와 UGL 가격이 판정 장부에 기록돼요. 첫 기록이 쌓이면 여기서 채점돼요.")
+        st.caption("기록은 지울 수도 고칠 수도 없는 판정 장부에 남아요. 반도체 신호와 같은 방식으로 '신호대로 했으면 얼마'를 앞으로 계속 쌓아요.")
+    with st.expander("대기금 돌리기 검증 · 반도체 꺼지면 현금 vs 금 2배", expanded=False, icon=":material/swap_horiz:"):
+        render_rotation_results()
 
 def page_briefing() -> None:
     page_header("BRIEFING", "발할라 브리핑", "오늘 할 일 · 지금 상태 · 이번 주 일정 · 지금까지 데이터가 알려준 것",
@@ -1694,6 +1764,21 @@ def page_briefing() -> None:
                 tasks.append(("stop", "H안 · " + act["text"].replace("**", "")))
     except Exception as exc:
         LOGGER.warning("H안 점검 실패: %s", exc)
+    # 2세트부터: 세트별 대기금 행동
+    try:
+        sets_ = plan.get(core.H_SETS_KEY) or []
+        if sets_:
+            sst_, gst2_ = load_trend_state(), load_gold_state()
+            for j_, x_ in enumerate(sets_):
+                x_ = {**core.h_set_default(j_ + 2), **x_}
+                tk_ = x_.get("reserve", "SOXL")
+                px_ = (load_snapshot((tk_,)).get(tk_) or (np.nan,))[0]
+                a_ = core.h_action_set(gst2_ if x_.get("signal") == "gold" else sst_, x_, px_, fx, tk_, x_.get("signal", "sox"),
+                                       int(x_.get("reserve_days") or 1))
+                if a_["level"] == "stop":
+                    tasks.append(("stop", f"{x_['name']} · " + a_["text"].replace("**", "")))
+    except Exception as exc:
+        LOGGER.warning("세트별 대기금 점검 실패: %s", exc)
     # 금 신호 (세 번째 세트 대기금용): 바뀐 날 알림
     try:
         gst_ = load_gold_state()

@@ -902,3 +902,14 @@ def test_grade_trend_log_kind():
     close = pd.Series([10.0, 10.5, 11.0, 11.2], index=pd.to_datetime(["2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05"]))
     g = core.grade_trend_log(log, close, kind="trend_gold")
     assert len(g["rows"]) == 2 and len(g["trades"]) == 2 and g["paper_krw"] > 20_000_000
+
+
+def test_h_action_set_and_progress_names():
+    stt = {"on": True, "since": "2026-12-01", "need": ""}
+    x = {**core.h_set_default(3, "UGL"), "reserve_cash_krw": 20_000_000}
+    a = core.h_action_set(stt, x, 50.0, 1400, "UGL", "gold", 20)
+    assert a["level"] == "stop" and a["buy"] == int(1_000_000 * 0.9975 // 70_000) and "금" in a["text"]
+    off = core.h_action_set({**stt, "on": False}, {**x, "hold_shares": 100, "reserve_cash_krw": 0}, 50.0, 1400, "UGL", "gold", 20)
+    assert off["sell"] == 100
+    pr = core.h_progress({**x, "hold_shares": 10}, 40.0, 1400, inf_name="SOXL", res_name="UGL", res_price=50.0)
+    assert "UGL" in pr["칸"].iloc[2] and pr["지금(원)"].iloc[2] == 20_000_000 + 10 * 50 * 1400
