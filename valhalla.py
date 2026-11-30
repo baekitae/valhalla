@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.30-14"
+REQUIRED_CORE_VERSION = "2026.11.30-15"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -4323,6 +4323,29 @@ def render_second_set(pct, share) -> None:
         st.dataframe(pd.DataFrame(crs).T, width="stretch")
         st.caption("위 표 = 위기에서 시작했을 때 두 세트 합계 최대 순손실. ②·③은 두 번째 세트 돈이 늦게 들어가는 만큼 손실도 이익도 작아질 수 있어서, "
                    "'가장 깊이 빠졌을 때'(넣은 돈 대비 %)도 같이 보세요.")
+    mu = sd.get("multi") or {}
+    if mu:
+        st.markdown("**대기금 한 번에 vs 20일 분할 · 세 세트까지**")
+
+        def mrow(k, x, part):
+            m = x.get(part) or {}
+            return {"방식": k, "넣는 돈": won(m.get("deposited")), "손실로 끝난 비율": share(m.get("loss_share")),
+                    "2년 중간 결과": pct((m.get("median_final") or 1) - 1), "가장 깊이 빠졌을 때 (나쁜 5%)": pct((m.get("worst_ratio_p5") or 1) - 1),
+                    "순이익 중간": won(m.get("median_net")), "순이익 좋은 5%": won(m.get("p95_net")),
+                    "보통 최대 손실": won(m.get("median_worst_net")), "나쁜 5% 최대 손실": won(m.get("p5_worst_net")),
+                    "최악 손실": won(m.get("worst_net"))}
+        st.caption("2000년~ (금 3배는 자료가 2004년 말부터라 2005년~ 표에서 비교)")
+        st.dataframe(pd.DataFrame([mrow(k, x, "full") for k, x in mu.items() if (x.get("full") or {}).get("n")]),
+                     hide_index=True, width="stretch")
+        st.caption("2005년~ 같은 기간 (금·부동산 포함 공정 비교)")
+        st.dataframe(pd.DataFrame([mrow(k, x, "since2005") for k, x in mu.items()]), hide_index=True, width="stretch")
+        with st.expander("위기 구간 · 실제 가격"):
+            st.dataframe(pd.DataFrame({k: {c: won(v.get("worst_net")) for c, v in ((x.get("full") or x.get("since2005") or {}).get("crises") or {}).items()}
+                                       for k, x in mu.items()}).T, width="stretch")
+            st.caption("위기에서 시작했을 때 최대 순손실.")
+            st.dataframe(pd.DataFrame({k: {p: won(v.get("net")) for p, v in (x.get("real") or {}).items()} for k, x in mu.items()}).T,
+                         width="stretch")
+            st.caption("실제 SOXL·QQQ 가격(금·부동산은 합성 3배)으로 돌린 순이익.")
     st.caption(f"롤링 = 2000년(또는 자료 시작)부터 21거래일마다 2년씩. 합성 3배 = 기초지수 하루 수익률 × 3 − 비용 − 2×단기금리. "
                f"ERX·금은 실제 ETF가 2배라 3배 합성 결과와 실제가 달라요. 계산 {sd.get('run_at', '')}.")
 

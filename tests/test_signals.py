@@ -824,3 +824,18 @@ def test_stagger_and_reserve_split():
     h1 = core.sim_plan(s, q, "H", on)
     h20 = core.sim_plan(s, q, "H", on, reserve_days=20)
     assert h1["deposited"] == h20["deposited"] and h1["net"] != h20["net"]
+
+
+def test_multi_sets_matches_two_sets():
+    idx = pd.bdate_range("2001-01-01", periods=600)
+    rng = np.random.default_rng(9)
+    u = pd.Series(np.cumprod(1 + rng.normal(0.0005, 0.02, 600)), idx)
+    q = pd.Series(np.cumprod(1 + rng.normal(0.0004, 0.01, 600)), idx)
+    s = core.synth_leveraged(u, 3, 0.0095, 0.02).iloc[:504]
+    on = core.trend_signal(u)
+    two = core.sim_two_sets(s, q.iloc[:504], on, s, q.iloc[:504], on, start2_at=30, reserve_days2=20)
+    m = core.sim_multi_sets(q.iloc[:504], [{"lev": s, "on": on}, {"lev": s, "on": on, "stagger": True, "reserve_days": 20}])
+    assert abs(two["net"] - m["net"]) < 1e-9 and m["starts"][1] == two["start2_day"]
+    m3 = core.sim_multi_sets(q.iloc[:504], [{"lev": s, "on": on}, {"lev": s, "on": on, "stagger": True},
+                                            {"lev": s, "on": on, "stagger": True}])
+    assert m3["deposited"] == 12 and m3["starts"][2] > m3["starts"][1] > 0

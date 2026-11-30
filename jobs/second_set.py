@@ -141,9 +141,75 @@ def main() -> int:
                           "median_start2": float(df["start2_day"].median()), "crises": cr, "real": realr}
         print(vname, {k: stagger[vname][k] for k in ("n", "loss_share", "median_final", "median_net", "median_worst_net",
                                                      "p5_worst_net", "worst_net", "worst_ratio_p5", "median_start2")}, cr, realr)
+    # === 한 세트 대기금 분할 · 세 세트 비교 ===
+    gld, iyr = close("GLD", True), close("IYR", True)
+    g3 = core.synth_leveraged(gld, 3.0, 0.0095, rate)
+    d3 = core.synth_leveraged(iyr[iyr.index >= "1999-01-01"], 3.0, 0.0099, rate)
+    on_g, on_d = core.trend_signal(gld), core.trend_signal(iyr)
+    S = lambda rd=1, st=False: {"lev": s1, "on": on1, "reserve_days": rd, "stagger": st}
+    multi_v = {
+        "한 세트 · 대기금 한 번에 (지금 규칙)": [S()],
+        "한 세트 · 대기금 20일 분할": [S(20)],
+        "세 세트 · 같은 날 · 전부 한 번에": [S(), S(), S()],
+        "세 세트 · 30회차씩 엇갈림 · 첫 세트만 한 번에, 2·3은 분할": [S(), S(20, True), S(20, True)],
+        "세 세트 · 30회차씩 엇갈림 · 전부 분할": [S(20), S(20, True), S(20, True)],
+        "세 세트 · 엇갈림 · 세 번째는 금 3배": [S(), S(20, True), {"lev": g3, "on": on_g, "reserve_days": 20, "stagger": True}],
+        "세 세트 · 엇갈림 · 세 번째는 부동산 3배": [S(), S(20, True), {"lev": d3, "on": on_d, "reserve_days": 20, "stagger": True}],
+    }
+
+    def run_multi(sets, since):
+        ix = qqq.index[qqq.index >= since]
+        for x in sets:
+            ix = ix.intersection(x["lev"].dropna().index)
+        bq = qqq.reindex(ix)
+        rows = []
+        for st0 in range(0, len(ix) - 504, 21):
+            seg = ix[st0:st0 + 504]
+            r = core.sim_multi_sets(bq.reindex(seg), [{**x, "lev": x["lev"].reindex(seg)} for x in sets])
+            if r:
+                rows.append(r)
+        df = pd.DataFrame(rows)
+        if df.empty:
+            return {}
+        cr = {}
+        for cname in CRISIS_USE:
+            seg = ix[ix >= CRISES[cname]][:504]
+            if len(seg) < 200:
+                continue
+            r = core.sim_multi_sets(bq.reindex(seg), [{**x, "lev": x["lev"].reindex(seg)} for x in sets])
+            if r:
+                cr[cname] = {"worst_net": r["worst_net"], "net": r["net"]}
+        return {"n": int(len(df)), "from": str(ix[0].date()), "deposited": float(4 * len(sets)),
+                "loss_share": float((df["final"] < 1).mean()), "median_final": float(df["final"].median()),
+                "median_net": float(df["net"].median()), "p95_net": float(df["net"].quantile(0.95)),
+                "median_worst_net": float(df["worst_net"].median()), "p5_worst_net": float(df["worst_net"].quantile(0.05)),
+                "worst_net": float(df["worst_net"].min()), "worst_ratio_p5": float(df["min"].quantile(0.05)),
+                "ruin_share": float(df["ruin"].mean()), "crises": cr}
+
+    multi = {}
+    for vname, sets in multi_v.items():
+        multi[vname] = {"full": run_multi(sets, "2000-01-01"), "since2005": run_multi(sets, "2005-01-01")}
+        realr = {}
+        for pname, (p0, p1) in REAL_PERIODS.items():
+            ri = soxl_real.index.intersection(qqq.index)
+            ri = ri[(ri >= p0) & ((ri <= p1) if p1 else True)]
+            rs = []
+            for x in sets:
+                lv = x["lev"]
+                if lv is s1:
+                    lv = soxl_real
+                elif lv is g3:
+                    lv = core.synth_leveraged(gld, 3.0, 0.0095, rate)
+                rs.append({**x, "lev": lv.reindex(ri)})
+            r = core.sim_multi_sets(qqq.reindex(ri), rs)
+            realr[pname] = {"net": r.get("net"), "worst_net": r.get("worst_net")} if r else {}
+        multi[vname]["real"] = realr
+        print(vname, {k: multi[vname]["full"].get(k) for k in ("from", "loss_share", "median_net", "p95_net", "median_worst_net",
+                                                               "p5_worst_net", "worst_net", "worst_ratio_p5")},
+              {k: multi[vname]["since2005"].get(k) for k in ("median_net", "p5_worst_net", "worst_net")}, realr)
     run_at = dt.datetime.utcnow().isoformat(timespec="minutes") + "Z"
     sb.table(core.PORTFOLIO_SETTINGS).upsert({"key": core.SECOND_KEY, "value": r4({"run_at": run_at, "unit_krw": 10_000_000,
-                                                                                  "sets": out, "stagger": stagger})}, on_conflict="key").execute()
+                                                                                  "sets": out, "stagger": stagger, "multi": multi})}, on_conflict="key").execute()
     print("두 번째 세트 비교 저장 완료", run_at)
     return 0
 

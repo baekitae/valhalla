@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.30-14"
+CORE_VERSION = "2026.11.30-15"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -5243,6 +5243,38 @@ def stagger_start(lev: pd.Series, splits: int = 60, at: int = 30, target: float 
         if a.buys >= at:
             return i + 1          # 그다음 거래일에 두 번째 세트 시작
     return None
+
+
+def sim_multi_sets(base: pd.Series, sets: list, plan: str = "H", at: int = 30) -> dict:
+    """여러 세트를 나란히. sets = [{"lev": 시세, "on": 추세, "reserve_days": 1|20, "stagger": bool}, ...]
+    stagger=True면 바로 앞 세트가 (자기 시작 이후) 무한매수 at회째 산 다음 날 시작. 세트 1개 = 4."""
+    idx = base.dropna().index
+    for x in sets:
+        idx = idx.intersection(x["lev"].dropna().index)
+    if len(idx) < 60:
+        return {}
+    starts, eq, dep, nets = [], np.zeros(len(idx)), np.zeros(len(idx)), []
+    for j, x in enumerate(sets):
+        k = 0
+        if j and x.get("stagger"):
+            prev_k = starts[-1]
+            off = stagger_start(sets[j - 1]["lev"].reindex(idx[prev_k:]), at=at)
+            if off is None:
+                return {}
+            k = prev_k + off
+        if len(idx) - k < 30:
+            return {}
+        starts.append(k)
+        r = sim_plan(x["lev"].reindex(idx[k:]), base.reindex(idx[k:]), plan, x["on"], keep=True, reserve_days=x.get("reserve_days", 1))
+        if not r:
+            return {}
+        eq[k:] += r["eq"]
+        dep[k:] += r["dep"]
+        nets.append(r["net"])
+    net, ratio = eq - dep, eq / dep
+    return {"final": float(ratio[-1]), "net": float(net[-1]), "worst_net": float(net.min()), "min": float(ratio.min()),
+            "ruin": bool(ratio.min() <= 0.2), "deposited": float(dep[-1]), "mdd": float((eq / np.maximum.accumulate(eq) - 1).min()),
+            "nets": nets, "starts": starts}
 
 
 def sim_two_sets(lev1: pd.Series, base1: pd.Series, on1: pd.Series, lev2: pd.Series, base2: pd.Series, on2: pd.Series,
