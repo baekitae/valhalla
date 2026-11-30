@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.30-19"
+CORE_VERSION = "2026.11.30-20"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -5504,10 +5504,10 @@ def regime_returns(price: pd.Series, on: pd.Series, horizon: int = 20) -> dict:
 
 
 def grade_trend_log(log: pd.DataFrame, close: pd.Series, start_krw: float = 20_000_000, fee: float = 0.0025,
-                    horizon: int = 20) -> dict:
+                    horizon: int = 20, kind: str = "trend") -> dict:
     """앞으로 검증: 판정 장부의 'trend' 줄(장 마감 전 기록)로 모의 대기금을 굴려 봐요.
     켜짐 기록 + 미보유 → 기록가에 전액 매수 / 꺼짐 기록 + 보유 → 기록가에 전부 매도. 비교: 첫 기록가에 사서 보유 · 현금."""
-    t = log[log["kind"] == "trend"].sort_values("day") if log is not None and not log.empty else pd.DataFrame()
+    t = log[log["kind"] == kind].sort_values("day") if log is not None and not log.empty else pd.DataFrame()
     if t.empty:
         return {}
     close = close.dropna().sort_index()

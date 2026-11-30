@@ -893,3 +893,12 @@ def test_reserve_rotation_to_alt():
     assert base["deposited"] == rot["deposited"] == 4 and rot["net"] != base["net"] and rot["switches"] >= base["switches"]
     # alt 없으면 예전과 같음
     assert core.sim_plan(s, q, "H", on)["net"] == core.sim_plan(s, q, "H", on, alt=None)["net"]
+
+
+def test_grade_trend_log_kind():
+    log = pd.DataFrame([{"day": "2026-11-02", "kind": "trend_gold", "verdict": "on", "price": 10.0},
+                        {"day": "2026-11-03", "kind": "trend", "verdict": "off", "price": 30.0},
+                        {"day": "2026-11-04", "kind": "trend_gold", "verdict": "off", "price": 11.0}])
+    close = pd.Series([10.0, 10.5, 11.0, 11.2], index=pd.to_datetime(["2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05"]))
+    g = core.grade_trend_log(log, close, kind="trend_gold")
+    assert len(g["rows"]) == 2 and len(g["trades"]) == 2 and g["paper_krw"] > 20_000_000

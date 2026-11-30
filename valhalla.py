@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.30-19"
+REQUIRED_CORE_VERSION = "2026.11.30-20"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -1581,6 +1581,25 @@ def render_h_plan(plan: dict, journal: pd.DataFrame, price: float, fx: float) ->
                 where = "반도체·금 둘 다 꺼짐 → 대기금은 현금이 맞아요"
             st.caption(f"{where}. 금: {gst['need']}")
     (st.warning if act["level"] == "stop" else st.info)(act["text"], icon=":material/trending_up:")
+    with st.expander("금 신호 앞으로 검증 · 세 번째 세트 대기금(금 2배) 모의 2,000만", expanded=False, icon=":material/fact_check:"):
+        try:
+            glog = pd.DataFrame(core._rows(get_supabase().table(core.VERDICT_TABLE).select("*").eq("kind", "trend_gold").order("day")
+                                           .limit(2000).execute())) if backend() == "supabase" else pd.DataFrame()
+        except Exception:
+            glog = pd.DataFrame()
+        ugl_c = load_long("UGL", "2y", False)
+        gg = core.grade_trend_log(glog, ugl_c["Close"], kind="trend_gold") if (not glog.empty and ugl_c is not None) else {}
+        if gg:
+            k = st.columns(3)
+            k[0].metric("신호대로 (모의)", f"{gg['paper_krw']:,.0f}원", f"{gg['start']}부터", delta_color="off", delta_arrow="off", border=True)
+            k[1].metric("그냥 보유했다면", f"{gg['hold_krw']:,.0f}원", delta_color="off", delta_arrow="off", border=True)
+            k[2].metric("20일 뒤 맞은 비율", "—" if gg.get("hit") is None else f"{gg['hit'] * 100:.0f}%", delta_color="off", delta_arrow="off", border=True)
+            st.dataframe(gg["rows"], hide_index=True, width="stretch",
+                         column_config={"기록가": st.column_config.NumberColumn(format="$%.2f"),
+                                        "20일 뒤": st.column_config.NumberColumn(format="%+.1f%%")})
+        else:
+            st.caption("매일 장 마감 전(한국 새벽)에 금 신호와 UGL 가격이 판정 장부에 기록돼요. 첫 기록이 쌓이면 여기서 채점돼요.")
+        st.caption("기록은 지울 수도 고칠 수도 없는 판정 장부에 남아요. 반도체 신호와 같은 방식으로 '신호대로 했으면 얼마'를 앞으로 계속 쌓아요.")
     with st.expander("대기금 돌리기 검증 · 반도체 꺼지면 현금 vs 금 2배", expanded=False, icon=":material/swap_horiz:"):
         render_rotation_results()
     auto_soxl = h_soxl_account_value(plan, journal, price, fx)
@@ -1675,6 +1694,15 @@ def page_briefing() -> None:
                 tasks.append(("stop", "H안 · " + act["text"].replace("**", "")))
     except Exception as exc:
         LOGGER.warning("H안 점검 실패: %s", exc)
+    # 금 신호 (세 번째 세트 대기금용): 바뀐 날 알림
+    try:
+        gst_ = load_gold_state()
+        if gst_ and gst_.get("changed"):
+            tasks.append(("info", ("🟡 금 추세 켜짐" if gst_["on"] else "⚪ 금 추세 꺼짐") + f" ({gst_['date']} 종가 기준) — "
+                                  + ("금 대기금 세트가 있으면 UGL 매수 신호예요." if gst_["on"] else "금 대기금 세트가 있으면 UGL 전부 매도 신호예요.")
+                                  + f" {gst_['need']}"))
+    except Exception as exc:
+        LOGGER.warning("금 신호 점검 실패: %s", exc)
     # 2027 구조: 회복 계좌 단계 정리 가격 도달 · 두 번째 세트까지 남은 돈
     try:
         roles_, on_ = core.account_roles(plan)

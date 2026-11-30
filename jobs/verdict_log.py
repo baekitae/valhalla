@@ -89,6 +89,19 @@ def main() -> int:
                      "reason": f"반도체 지수 {tst['close']:,.0f} · 200일선 {tst['ma200']:,.0f} ({tst['gap200']:+.1f}%) · 50일선 {tst['ma50']:,.0f}",
                      "payload": _js({"sox": tst["close"], "ma200": tst["ma200"], "ma50": tst["ma50"], "since": tst["since"],
                                      "asof": tst["date"], "et": now_et.strftime("%H:%M")})})
+    # 금 추세 (세 번째 세트 대기금용) — GLD 어제까지 종가 기준 · 실행 가격 = 지금 UGL(금 2배)
+    try:
+        gld = with_today("GLD")
+        ugl = with_today("UGL")
+        gst = core.trend_state(gld[gld.index < day]["Close"])
+        if gst and not ugl.empty:
+            recs.append({**base, "price": round(float(ugl["Close"].iloc[-1]), 4), "kind": "trend_gold",
+                         "verdict": "on" if gst["on"] else "off",
+                         "reason": f"금(GLD) {gst['close']:,.2f} · 200일선 {gst['ma200']:,.2f} ({gst['gap200']:+.1f}%) · 50일선 {gst['ma50']:,.2f}",
+                         "payload": _js({"gld": gst["close"], "ma200": gst["ma200"], "ma50": gst["ma50"], "since": gst["since"],
+                                         "asof": gst["date"], "et": now_et.strftime("%H:%M")})})
+    except Exception:
+        traceback.print_exc()
     sb.table(core.VERDICT_TABLE).upsert(recs, on_conflict="day,kind", ignore_duplicates=True).execute()
     print(f"{day.date()} {now_et:%H:%M} ET · SOXL ${snap['price']:.2f} · 시나리오 {snap['code']} · 다시 사기 {rb['mode']}")
     return 0
