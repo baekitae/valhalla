@@ -144,6 +144,7 @@ def main() -> int:
     # === 한 세트 대기금 분할 · 세 세트 비교 ===
     gld, iyr = close("GLD", True), close("IYR", True)
     g3 = core.synth_leveraged(gld, 3.0, 0.0095, rate)
+    g2 = core.synth_leveraged(gld, 2.0, 0.0095, rate)     # 실제 상품 UGL(금 2배)
     d3 = core.synth_leveraged(iyr[iyr.index >= "1999-01-01"], 3.0, 0.0099, rate)
     on_g, on_d = core.trend_signal(gld), core.trend_signal(iyr)
     S = lambda rd=1, st=False: {"lev": s1, "on": on1, "reserve_days": rd, "stagger": st}
@@ -155,12 +156,24 @@ def main() -> int:
         "세 세트 · 30회차씩 엇갈림 · 전부 분할": [S(20), S(20, True), S(20, True)],
         "세 세트 · 엇갈림 · 세 번째는 금 3배": [S(), S(20, True), {"lev": g3, "on": on_g, "reserve_days": 20, "stagger": True}],
         "세 세트 · 엇갈림 · 세 번째는 부동산 3배": [S(), S(20, True), {"lev": d3, "on": on_d, "reserve_days": 20, "stagger": True}],
+        "제안안: 1·2 전부 SOXL · 3은 무한매수 SOXL + 대기금 금 2배":
+            [S(), S(20, True), {"lev": s1, "on": on_g, "reserve": g2, "reserve_days": 20, "stagger": True}],
+        "대안1: 1·2 전부 SOXL · 3은 전부 금 2배":
+            [S(), S(20, True), {"lev": g2, "on": on_g, "reserve_days": 20, "stagger": True}],
+        "대안2: 1 전부 SOXL · 2는 대기금 금 2배 · 3은 전부 금 2배":
+            [S(), {"lev": s1, "on": on_g, "reserve": g2, "reserve_days": 20, "stagger": True},
+             {"lev": g2, "on": on_g, "reserve_days": 20, "stagger": True}],
+        "대안3: 1 전부 SOXL · 2·3 모두 대기금만 금 2배":
+            [S(), {"lev": s1, "on": on_g, "reserve": g2, "reserve_days": 20, "stagger": True},
+             {"lev": s1, "on": on_g, "reserve": g2, "reserve_days": 20, "stagger": True}],
     }
 
     def run_multi(sets, since):
         ix = qqq.index[qqq.index >= since]
         for x in sets:
             ix = ix.intersection(x["lev"].dropna().index)
+            if x.get("reserve") is not None:
+                ix = ix.intersection(x["reserve"].dropna().index)
         bq = qqq.reindex(ix)
         rows = []
         for st0 in range(0, len(ix) - 504, 21):
@@ -195,12 +208,11 @@ def main() -> int:
             ri = ri[(ri >= p0) & ((ri <= p1) if p1 else True)]
             rs = []
             for x in sets:
-                lv = x["lev"]
-                if lv is s1:
-                    lv = soxl_real
-                elif lv is g3:
-                    lv = core.synth_leveraged(gld, 3.0, 0.0095, rate)
-                rs.append({**x, "lev": lv.reindex(ri)})
+                lv = soxl_real if x["lev"] is s1 else x["lev"]
+                y = {**x, "lev": lv.reindex(ri)}
+                if x.get("reserve") is not None:
+                    y["reserve"] = x["reserve"].reindex(ri)
+                rs.append(y)
             r = core.sim_multi_sets(qqq.reindex(ri), rs)
             realr[pname] = {"net": r.get("net"), "worst_net": r.get("worst_net")} if r else {}
         multi[vname]["real"] = realr
