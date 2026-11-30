@@ -174,7 +174,7 @@ def main() -> int:
         cr = {}
         for cname in CRISIS_USE:
             seg = ix[ix >= CRISES[cname]][:504]
-            if len(seg) < 200:
+            if len(seg) < 200 or (seg[0] - pd.Timestamp(CRISES[cname])).days > 10:   # 자료가 위기 뒤에 시작하면 빼기
                 continue
             r = core.sim_multi_sets(bq.reindex(seg), [{**x, "lev": x["lev"].reindex(seg)} for x in sets])
             if r:
