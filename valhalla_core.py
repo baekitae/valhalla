@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.30-21"
+CORE_VERSION = "2026.11.30-22"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -5454,6 +5454,22 @@ def trend_state(sox_close: pd.Series, fast: int = 50, slow: int = 200) -> dict:
     return {"on": on, "changed": changed, "since": str(pd.Timestamp(since).date()), "date": str(c.index[-1].date()),
             "close": last, "ma200": m_s, "ma50": m_f, "gap200": (last / m_s - 1) * 100, "need": need,
             "on_share_1y": float(st.iloc[-252:].mean())}
+
+
+JOURNAL_SYNC_KEY = "journal_synced"
+
+
+def signals_job_overdue(last_ran: pd.Timestamp, now: pd.Timestamp, hour: int = 6, minute: int = 43, grace_h: float = 8.0) -> bool:
+    """신호 자동 점검(한국 시간 화~토 06:43 예정, GitHub 지연 몇 시간)이 예정 회차를 놓쳤는지.
+    가장 최근 예정 시각 + 여유(grace_h)가 지났는데 그 예정 시각(지연 감안 −1시간) 뒤 기록이 없으면 True."""
+    now, last_ran = pd.Timestamp(now), pd.Timestamp(last_ran)
+    d = now.normalize()
+    for _ in range(8):
+        sched = d + pd.Timedelta(hours=hour, minutes=minute)
+        if d.dayofweek in (1, 2, 3, 4, 5) and sched + pd.Timedelta(hours=grace_h) <= now:
+            return last_ran < sched - pd.Timedelta(hours=1)
+        d -= pd.Timedelta(days=1)
+    return False
 
 
 H_SETS_KEY = "h_sets"         # 2세트부터: [{name, inf, reserve, signal, reserve_days, 금액들...}]

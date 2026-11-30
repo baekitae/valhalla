@@ -913,3 +913,14 @@ def test_h_action_set_and_progress_names():
     assert off["sell"] == 100
     pr = core.h_progress({**x, "hold_shares": 10}, 40.0, 1400, inf_name="SOXL", res_name="UGL", res_price=50.0)
     assert "UGL" in pr["칸"].iloc[2] and pr["지금(원)"].iloc[2] == 20_000_000 + 10 * 50 * 1400
+
+
+def test_signals_job_overdue_weekend():
+    T = pd.Timestamp
+    # 토 13:02 마지막 → 월 13:37: 일·월은 예정 없음 → 정상
+    assert not core.signals_job_overdue(T("2026-11-28 13:02"), T("2026-11-30 13:37"))
+    # 화 07:30 예정 + 지연 → 화 12:00엔 아직 여유
+    assert not core.signals_job_overdue(T("2026-11-28 13:02"), T("2026-12-01 12:00"))
+    # 화 16:00까지 기록 없으면 놓침
+    assert core.signals_job_overdue(T("2026-11-28 13:02"), T("2026-12-01 16:00"))
+    assert not core.signals_job_overdue(T("2026-12-01 13:10"), T("2026-12-01 16:00"))

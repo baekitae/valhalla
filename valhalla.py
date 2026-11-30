@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.30-21"
+REQUIRED_CORE_VERSION = "2026.11.30-22"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -718,6 +718,12 @@ def sync_kiwoom(files, account: str) -> None:
             parsed.append(df)
     for note in notes:
         st.caption(note)
+    if backend() == "supabase" and any(not d.empty for d in parsed):
+        try:
+            last_trade = max(str(d["Date"].max())[:10] for d in parsed if not d.empty)
+            save_settings(core.JOURNAL_SYNC_KEY, {"at": now_kst().strftime("%Y-%m-%d %H:%M"), "last_trade": last_trade})
+        except Exception as exc:
+            LOGGER.warning("동기화 시각 저장 실패: %s", exc)
     if backend() == "supabase":
         try:
             n = save_cashflow_files(files, account, quiet=True)
@@ -1863,7 +1869,11 @@ def page_briefing() -> None:
         if len(chk["over_hard"]):
             tasks.append(("stop", f"투자 원칙 위반 {len(chk['over_hard'])}건: 최근 2주 하루 매수가 {plan['buy_max_krw']:,}원을 넘은 날이 있어요."))
     if not journal.empty and pd.to_datetime(journal["Date"]).max() < now - pd.Timedelta(days=14):
-        tasks.append(("warn", f"매매 일지가 {pd.to_datetime(journal['Date']).max():%m/%d}에서 멈춰 있어요. 키움 CSV를 동기화하면 원칙 점검·세금 장부가 정확해져요."))
+        sync_ = load_settings(core.JOURNAL_SYNC_KEY, backend()) or {}
+        synced = pd.Timestamp(sync_["at"]) if sync_.get("at") else None
+        if synced is None or synced < now - pd.Timedelta(days=14):
+            tasks.append(("warn", f"마지막 매매가 {pd.to_datetime(journal['Date']).max():%m/%d}이에요. 그 뒤 매매가 없었다면 괜찮아요. "
+                                  "새로 사고판 게 있으면 키움 CSV를 올려 주세요 (올리면 2주 동안 이 알림이 꺼져요)."))
     # 가까운 일정
     ev = core.upcoming_events(now, days=3)
     for _, e in ev.iterrows():
@@ -1872,8 +1882,8 @@ def page_briefing() -> None:
     run = load_last_run(backend())
     if run:
         ran = pd.Timestamp(run["ran_at"])
-        if (now - ran) > pd.Timedelta(hours=30):
-            tasks.append(("warn", f"자동 점검이 {ran:%m/%d %H:%M} 이후 멈춰 있어요. 숫자가 오래됐을 수 있어요."))
+        if core.signals_job_overdue(ran, now):
+            tasks.append(("warn", f"자동 점검이 {ran:%m/%d %H:%M} 이후 예정 회차를 놓쳤어요 (한국 시간 화~토 아침). 숫자가 오래됐을 수 있어요."))
 
     section("오늘 할 일", f"{now:%m월 %d일 %H:%M} 기준. 행동이 필요한 것만 모았어요.")
     if not tasks:
