@@ -854,3 +854,18 @@ def test_reserve_instrument():
     assert abs(same["net"] - expl["net"]) < 1e-12
     other = core.sim_plan(s, q, "H", core.trend_signal(g), reserve=core.synth_leveraged(g, 2, 0.0095, 0.02))
     assert other["deposited"] == same["deposited"] and other["net"] != same["net"]
+
+
+def test_scout_rank():
+    A = {"median_net": 2.0, "p5_worst_net": -3.0}
+    mk = lambda b, c, **kw: {"underlying": "X", "low_corr": True, "liquid": True, "lev": 2, "trend_on_now": False,
+                             "structs": {"a": {"summary": A}, "b": {"summary": b}, "c": {"summary": c}}, **kw}
+    cands = {"SOXL": {"underlying": "^SOX", "structs": {"a": {"summary": A}}},
+             "금": mk({"median_net": 2.4, "p5_worst_net": -2.4}, {"median_net": 2.2, "p5_worst_net": -1.8}),
+             "국채": mk({"median_net": 1.7, "p5_worst_net": -2.7}, {"median_net": 1.5, "p5_worst_net": -2.0}),
+             "비슷": mk({"median_net": 2.4, "p5_worst_net": -2.4}, {"median_net": 2.2, "p5_worst_net": -1.8}, low_corr=False, corr=0.85),
+             "나쁨": mk({"median_net": 2.0, "p5_worst_net": -3.5}, {"median_net": 2.0, "p5_worst_net": -3.2})}
+    r = core.scout_rank(cands)
+    assert r["금"]["rank"] == 1 and r["금"]["struct"] == "c" and r["국채"]["rank"] == 2
+    assert r["비슷"]["rank"] is None and "비슷" in r["비슷"]["note"]
+    assert "손실 방어" in r["나쁨"]["note"] and r["SOXL"]["note"].startswith("기준")

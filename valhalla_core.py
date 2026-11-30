@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.30-16"
+CORE_VERSION = "2026.11.30-17"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -5309,6 +5309,54 @@ def sim_multi_sets(base: pd.Series, sets: list, plan: str = "H", at: int = 30) -
     return {"final": float(ratio[-1]), "net": float(net[-1]), "worst_net": float(net.min()), "min": float(ratio.min()),
             "ruin": bool(ratio.min() <= 0.2), "deposited": float(dep[-1]), "mdd": float((eq / np.maximum.accumulate(eq) - 1).min()),
             "nets": nets, "starts": starts}
+
+
+def scout_rank(cands: dict, rules: dict | None = None) -> dict:
+    """세트 후보 추천 순위 · 비고.
+    통과(상관·거래대금·손실 기준)한 후보만 순위: 나쁜 5% 손실이 a(전부 SOXL)보다 얼마나 얕아졌는지(비율) + 순이익 유지(a 대비)의 절반.
+    구조는 b·c 중 점수가 높은 쪽. 탈락은 이유를 적음."""
+    r = rules or SCOUT_RULES
+    scored, out = [], {}
+    for k, x in cands.items():
+        S = {sk: (v.get("summary") or {}) for sk, v in (x.get("structs") or {}).items()}
+        a = S.get("a") or {}
+        if x.get("underlying") == "^SOX" or not S.get("b") and not S.get("c"):
+            out[k] = {"rank": None, "struct": None, "score": None, "note": "기준 (첫 세트와 같은 종목)"}
+            continue
+        why = []
+        if not x.get("low_corr"):
+            why.append(f"SOXL과 너무 비슷 (상관 {x.get('corr', 0):.2f})")
+        if not x.get("liquid"):
+            why.append("거래량 부족")
+        best, best_sc = None, None
+        for sk in ("c", "b"):
+            m = S.get(sk) or {}
+            if not m or not a or not a.get("p5_worst_net"):
+                continue
+            imp = (m["p5_worst_net"] - a["p5_worst_net"]) / abs(a["p5_worst_net"])
+            keep = m["median_net"] / a["median_net"] if a.get("median_net") else 0.0
+            ok = imp > 0 and keep >= r["net_keep"]
+            sc = imp + 0.5 * (keep - 1)
+            if ok and (best_sc is None or sc > best_sc):
+                best, best_sc = sk, sc
+        if best is None:
+            why.append("손실 방어가 SOXL보다 못함")
+        if x.get("category") == "단일종목":
+            why.append("단일종목 (회사 하나에 집중 · 결과를 알고 고른 효과)")
+        if why or best is None:
+            out[k] = {"rank": None, "struct": None, "score": None, "note": "탈락: " + " · ".join(why)}
+        else:
+            scored.append((best_sc, k, best))
+    scored.sort(reverse=True)
+    names = {"b": "무한매수 SOXL + 대기금만 이 종목", "c": "무한매수·대기금 전부 이 종목"}
+    for i, (sc, k, sk) in enumerate(scored, 1):
+        x = cands[k]
+        extra = []
+        if x.get("lev", 3) < 3:
+            extra.append(f"{x.get('lev')}배 상품")
+        extra.append("지금 추세 켜짐" if x.get("trend_on_now") else "지금 추세 꺼짐 (켜질 때 시작)")
+        out[k] = {"rank": i, "struct": sk, "score": float(sc), "note": f"추천 {i}위 · {names[sk]} · " + " · ".join(extra)}
+    return out
 
 
 def sim_two_sets(lev1: pd.Series, base1: pd.Series, on1: pd.Series, lev2: pd.Series, base2: pd.Series, on2: pd.Series,

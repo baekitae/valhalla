@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.30-16"
+REQUIRED_CORE_VERSION = "2026.11.30-17"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -4274,13 +4274,15 @@ def render_scout(pct, share) -> None:
     usd = lambda v: "—" if v is None else f"${v / 1e6:,.0f}M"
     st.caption("첫 세트 = SOXL H안. 두 번째 세트는 첫 세트 30회차쯤 시작 + 대기금 20일 분할로 같게 두고 구조만 바꿨어요 "
                "(a 전부 SOXL · b 무한매수 SOXL + 대기금만 후보 · c 무한매수·대기금 전부 후보). 같은 후보 안에서는 같은 기간이에요.")
+    rk = core.scout_rank(cand, sc.get("rules"))
     rows = []
     for k, x in cand.items():
         S = {sk: (v.get("summary") or {}) for sk, v in (x.get("structs") or {}).items()}
         a, b, c = S.get("a", {}), S.get("b", {}), S.get("c", {})
         ps = x.get("passes") or {}
         ok = [n for n in ("b", "c") if ps.get(n)] if (x.get("liquid") and x.get("low_corr")) else []
-        rows.append({"후보": k, "분류": x.get("category"), "통과": " · ".join(ok) if ok else "",
+        rr = rk.get(k) or {}
+        rows.append({"순위": rr.get("rank"), "후보": k, "비고": rr.get("note", ""), "분류": x.get("category"), "통과": " · ".join(ok) if ok else "",
                      "SOXL 상관 (전체/최근2년)": f"{x.get('corr', 0):.2f} / {x.get('corr_recent', 0):.2f}",
                      "반도체 급락일 상관": f"{x.get('corr_down', 0):.2f}", "하루 거래대금": usd(x.get("dollar_vol")),
                      "지금 추세": "켜짐" if x.get("trend_on_now") else "꺼짐",
@@ -4290,8 +4292,12 @@ def render_scout(pct, share) -> None:
                      "a 최악": won(a.get("worst_net")), "b 최악": won(b.get("worst_net")), "c 최악": won(c.get("worst_net")),
                      "비교 시작": x.get("from")})
     df = pd.DataFrame(rows)
-    df["_o"] = df["통과"].eq("")
-    st.dataframe(df.sort_values(["_o", "후보"]).drop(columns="_o"), hide_index=True, width="stretch")
+    df["_o"] = df["순위"].fillna(999)
+    df["_b"] = ~df["비고"].str.startswith("기준")
+    st.dataframe(df.sort_values(["_o", "_b", "후보"]).drop(columns=["_o", "_b"]), hide_index=True, width="stretch",
+                 column_config={"순위": st.column_config.NumberColumn(format="%d위")})
+    st.caption("순위 = 통과한 후보 중 '나쁜 5% 손실이 SOXL보다 얕아진 비율 + 순이익 유지(SOXL 대비)의 절반' 점수 순. "
+               "구조는 b·c 중 점수가 높은 쪽을 적었어요.")
     r = sc.get("rules") or core.SCOUT_RULES
     st.caption(f"통과 = SOXL 상관 < {r['corr_max']} · 하루 거래대금 ≥ ${r['dollar_vol_min'] / 1e6:.0f}M · 그 구조의 나쁜 5% 손실이 a(전부 SOXL)보다 얕고 "
                f"순이익 중간이 a의 {r['net_keep'] * 100:.0f}% 이상. 금액 = 두 세트 합계 8,000만 기준 순이익(평가 − 넣은 돈).")
