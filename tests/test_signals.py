@@ -869,3 +869,11 @@ def test_scout_rank():
     assert r["금"]["rank"] == 1 and r["금"]["struct"] == "c" and r["국채"]["rank"] == 2
     assert r["비슷"]["rank"] is None and "비슷" in r["비슷"]["note"]
     assert "손실 방어" in r["나쁨"]["note"] and r["SOXL"]["note"].startswith("기준")
+
+
+def test_second_set_gap_and_recovery_column():
+    g = core.second_set_gap(15_000_000, 40_000_000, 5_000_000)
+    assert g["left"] == 20_000_000 and "2,000만 남음" in g["text"]
+    assert core.second_set_gap(30_000_000, 40_000_000, 12_000_000)["left"] == 0
+    rp = core.recovery_plan(90, 40, 1470, [70, 85, 102], set_krw=40_000_000, saved_krw=0)
+    assert "두 번째 세트까지(원)" in rp and rp["두 번째 세트까지(원)"].is_monotonic_decreasing

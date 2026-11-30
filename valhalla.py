@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.30-17"
+REQUIRED_CORE_VERSION = "2026.11.30-18"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -1102,6 +1102,28 @@ def harvest_now(plan: dict, journal: pd.DataFrame, cyc_: pd.DataFrame, price: fl
     return hv, fx_tax
 
 
+def recovery_shares(plan: dict, journal: pd.DataFrame, price: float, fx: float) -> float:
+    """회복 역할 계좌의 SOXL 주식 수 (12월 손절 전이면 손절 뒤 예상)."""
+    roles, active = core.account_roles(plan)
+    pos = core.positions_by_account(journal) if journal is not None and not journal.empty else pd.DataFrame()
+    if pos.empty:
+        return 0.0
+    p = pos[(pos["Ticker"] == "SOXL") & (pos["Qty"] > 1e-9)]
+    qty = {str(a): float(q) for a, q in zip(p["Account"], p["Qty"])}
+    sold = {}
+    if not active and pd.notna(price):
+        cyc_ = kiwoom_cycles(plan, journal)
+        if not cyc_.empty:
+            hv, _ = harvest_now(plan, journal, cyc_, price, fx)
+            if not hv["rows"].empty:
+                sold = {str(r["계좌"]): int(r["팔 주식"]) for _, r in hv["rows"].iterrows()}
+    return float(sum(max(0.0, q - (0 if active else sold.get(a, 0))) for a, q in qty.items() if roles.get(a, "회복") == "회복"))
+
+
+def set_size(plan: dict) -> float:
+    return float(plan.get("set_size_krw") or 40_000_000)
+
+
 def render_roles(plan: dict, journal: pd.DataFrame, price: float, fx: float) -> None:
     """2027 계좌 구조: 역할 · 회복 계좌 단계 정리 · 새 계좌 여력."""
     roles, active = core.account_roles(plan)
@@ -1140,12 +1162,23 @@ def render_roles(plan: dict, journal: pd.DataFrame, price: float, fx: float) -> 
     rec_q = float(edited.loc[edited["2027 역할"] == "회복", "12월 손절 뒤 보유"].sum())
     if rec_q > 0 and pd.notna(price):
         done = (plan.get(core.ROLE_KEY) or {}).get("recovery_done") or []
-        rp = core.recovery_plan(rec_q, price, fx, plan.get("recovery_tranches", core.RECOVERY_TRANCHES), done=done)
+        saved = float(plan.get(core.SET2_SAVED_KEY) or 0)
+        rp = core.recovery_plan(rec_q, price, fx, plan.get("recovery_tranches", core.RECOVERY_TRANCHES), done=done,
+                                set_krw=set_size(plan), saved_krw=saved)
         st.markdown(f"**회복 계좌 {rec_q:.0f}주 · 단계 정리 (1/3씩)** — 지금 가치 ≈{rec_q * price * fx:,.0f}원")
         st.dataframe(rp, hide_index=True, width="stretch",
                      column_config={"가격": st.column_config.NumberColumn(format="$%.0f"),
                                     "들어오는 돈(원)": st.column_config.NumberColumn(format="localized"),
-                                    "누적(원)": st.column_config.NumberColumn(format="localized")})
+                                    "누적(원)": st.column_config.NumberColumn(format="localized"),
+                                    "두 번째 세트까지(원)": st.column_config.NumberColumn(format="localized")})
+        sc_ = st.columns([1, 2])
+        new_saved = sc_[0].number_input("두 번째 세트용으로 따로 모은 돈(원)", min_value=0, step=1_000_000, value=int(saved),
+                                        key="set2_saved", help="강의비·적금 등 두 번째 세트에 쓸 돈. 회복 정리 누적에 더해서 계산해요.")
+        if int(new_saved) != int(saved) and backend() == "supabase":
+            save_settings(core.SETTINGS_KEY_PLAN, {**plan, core.SET2_SAVED_KEY: int(new_saved)})
+            st.rerun()
+        sc_[1].caption(f"'두 번째 세트까지' = 세트 {set_size(plan) / 1e4:,.0f}만 − (그 단계까지 회복 정리 누적 + 따로 모은 돈). "
+                       "회복 계좌는 12월 손절 뒤 '회복' 역할로 남는 계좌만 세요.")
         p1, p2 = core.recovery_price_for_value(rec_q, core.ACCOUNT_UNIT_KRW, fx), core.recovery_price_for_value(rec_q, 2 * core.ACCOUNT_UNIT_KRW, fx)
         st.caption(f"새 사이클 계좌 1개(1,000만)로 시작. 회복 계좌 전체 가치가 1,000만이 되는 가격 ≈ \\${p1:.0f}, 2,000만 ≈ \\${p2:.0f}. "
                    "정리한 돈이 1,000만 원 모일 때마다 빈 계좌를 새 사이클로 바꿔요. $56(매물대 띠 위) 아래에서는 팔지 않아요. "
@@ -1589,14 +1622,30 @@ def page_briefing() -> None:
                 tasks.append(("stop", "H안 · " + act["text"].replace("**", "")))
     except Exception as exc:
         LOGGER.warning("H안 점검 실패: %s", exc)
-    # 2027 구조: 회복 계좌 단계 정리 가격 도달
+    # 2027 구조: 회복 계좌 단계 정리 가격 도달 · 두 번째 세트까지 남은 돈
     try:
         roles_, on_ = core.account_roles(plan)
-        if on_ and soxl and pd.notna(soxl[0]):
+        if soxl and pd.notna(soxl[0]):
+            jr_, _ = load_table("trade_journal")
+            rq_ = recovery_shares(plan, jr_, soxl[0], fx)
             done_ = (plan.get(core.ROLE_KEY) or {}).get("recovery_done") or []
-            for i, t in enumerate(plan.get("recovery_tranches", core.RECOVERY_TRANCHES)):
-                if i not in done_ and soxl[0] >= t:
-                    tasks.append(("stop", f"회복 계좌 {i + 1}단계 정리 가격(${t:.0f}) 도달 — SOXL ${soxl[0]:.2f}. 세금·사이클 → 2027 계좌 구조에서 팔 주식 수를 확인하세요."))
+            tr_ = plan.get("recovery_tranches", core.RECOVERY_TRANCHES)
+            if rq_ > 0:
+                rp_ = core.recovery_plan(rq_, soxl[0], fx, tr_, done=done_, set_krw=set_size(plan),
+                                         saved_krw=float(plan.get(core.SET2_SAVED_KEY) or 0))
+                saved_ = float(plan.get(core.SET2_SAVED_KEY) or 0)
+                for i, t in enumerate(tr_):
+                    if i in done_:
+                        continue
+                    g_ = core.second_set_gap(float(rp_.iloc[i]["누적(원)"]), set_size(plan), saved_)
+                    if soxl[0] >= t and on_:
+                        tasks.append(("stop", f"회복 계좌 {i + 1}단계 정리 가격(${t:.0f}) 도달 — SOXL ${soxl[0]:.2f}. "
+                                              f"정리하면 누적 ≈{rp_.iloc[i]['누적(원)'] / 1e4:,.0f}만 → {g_['text']}. "
+                                              "팔 주식 수는 2027 계좌 구조에서 확인하세요."))
+                    else:
+                        tasks.append(("info", f"회복 다음 단계 ${t:.0f} ({(t / soxl[0] - 1) * 100:+.0f}% 남음) · 회복 계좌 {rq_:.0f}주 · "
+                                              f"여기까지 정리하면 누적 ≈{rp_.iloc[i]['누적(원)'] / 1e4:,.0f}만"
+                                              + (f" + 따로 모은 돈 {saved_ / 1e4:,.0f}만" if saved_ else "") + f" → {g_['text']}"))
                     break
     except Exception as exc:
         LOGGER.warning("회복 계좌 점검 실패: %s", exc)

@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.30-17"
+CORE_VERSION = "2026.11.30-18"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -4758,9 +4758,22 @@ def account_roles(plan: dict) -> tuple[dict, bool]:
     return roles, active
 
 
+SET2_SAVED_KEY = "set2_saved_krw"      # 두 번째 세트용으로 따로 모아 둔 돈 (원)
+
+
+def second_set_gap(cum_krw: float, set_krw: float = 40_000_000, saved_krw: float = 0.0) -> dict:
+    """회복 정리 누적 + 따로 모은 돈 → 두 번째 세트(set_krw)까지 남은 돈."""
+    have = max(0.0, float(cum_krw or 0)) + max(0.0, float(saved_krw or 0))
+    left = max(0.0, set_krw - have)
+    pct = min(1.0, have / set_krw) if set_krw else 0.0
+    text = (f"두 번째 세트({set_krw / 1e4:,.0f}만) 준비 완료" if left <= 0 else
+            f"두 번째 세트({set_krw / 1e4:,.0f}만)까지 {left / 1e4:,.0f}만 남음 ({pct * 100:.0f}%)")
+    return {"have": have, "left": left, "pct": pct, "text": text}
+
+
 def recovery_plan(recovery_qty: float, price: float, fx: float, tranches=None, unit_krw: float = ACCOUNT_UNIT_KRW,
-                  done: list | None = None) -> pd.DataFrame:
-    """회복 계좌 주식을 단계 가격에서 1/3씩 정리할 때: 팔 주식 · 들어오는 돈 · 누적 · 새 계좌 여력."""
+                  done: list | None = None, set_krw: float | None = None, saved_krw: float = 0.0) -> pd.DataFrame:
+    """회복 계좌 주식을 단계 가격에서 1/3씩 정리할 때: 팔 주식 · 들어오는 돈 · 누적 · 새 계좌 여력 · 두 번째 세트까지."""
     tranches = list(tranches or RECOVERY_TRANCHES)
     n = len(tranches)
     q = int(np.floor(recovery_qty + 1e-9))
@@ -4771,8 +4784,11 @@ def recovery_plan(recovery_qty: float, price: float, fx: float, tranches=None, u
         cash = sh * t * fx
         cum += cash
         status = "✅ 정리함" if done and i in done else ("🟢 도달" if price >= t else f"{(t / price - 1) * 100:+.0f}% 남음")
-        rows.append({"단계": f"{i + 1}단계", "가격": t, "팔 주식": sh, "들어오는 돈(원)": round(cash),
-                     "누적(원)": round(cum), "새 계좌 여력": int(cum // unit_krw), "상태": status})
+        row = {"단계": f"{i + 1}단계", "가격": t, "팔 주식": sh, "들어오는 돈(원)": round(cash),
+               "누적(원)": round(cum), "새 계좌 여력": int(cum // unit_krw), "상태": status}
+        if set_krw:
+            row["두 번째 세트까지(원)"] = round(second_set_gap(cum, set_krw, saved_krw)["left"])
+        rows.append(row)
     return pd.DataFrame(rows)
 
 
