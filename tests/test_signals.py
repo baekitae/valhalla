@@ -796,3 +796,15 @@ def test_carry_allows_two_shares_with_five_day_cap():
                         {"Account": "A", "Date": "2026-12-16", "Ticker": "SOXL", "usd": 156.4, "qty": 2, "krw": 210_000}])
     a = core.apply_principles(amt)
     assert a["판정"].iloc[-1] == "5일 평균" and core.check_buy_principle(a, 0, 0)["share_ok"] == 100.0
+
+
+def test_two_sets_same_equals_double():
+    idx = pd.bdate_range("2001-01-01", periods=600)
+    rng = np.random.default_rng(5)
+    u = pd.Series(np.cumprod(1 + rng.normal(0.0005, 0.02, 600)), idx)
+    q = pd.Series(np.cumprod(1 + rng.normal(0.0004, 0.01, 600)), idx)
+    s = core.synth_leveraged(u, 3, 0.0095, 0.02)
+    on = core.trend_signal(u)
+    r = core.sim_two_sets(s.iloc[:504], q.iloc[:504], on, s.iloc[:504], q.iloc[:504], on)
+    one = core.sim_plan(s.iloc[:504], q.iloc[:504], "H", on)
+    assert r["deposited"] == 2 * one["deposited"] and abs(r["net"] - 2 * one["net"]) < 1e-9

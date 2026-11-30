@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.30-12"
+CORE_VERSION = "2026.11.30-13"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -5075,6 +5075,20 @@ def sim_combo(lev_price: pd.Series, base_price: pd.Series, mode: str = "fixed", 
 # 35. G안: 추세가 확인될 때만 계좌 키우기 (A·D와 같은 단위로 비교 · 계좌 1개 = 1,000만 = 1)
 # ==========================================================================
 TREND_KEY = "stress_trend"
+SECOND_KEY = "stress_second"
+# 두 번째 세트 후보: 표시 이름 → (기초지수/ETF 야후 코드, 실제 레버리지 ETF, 비용, 설명)
+SECOND_SET_CANDIDATES = {
+    "SOXL 한 세트 더 (같은 것 두 번)": ("^SOX", "SOXL", 0.0095, "반도체 3배"),
+    "TQQQ (나스닥100 3배)": ("QQQ", "TQQQ", 0.0086, "나스닥100"),
+    "TECL (기술주 3배)": ("XLK", "TECL", 0.0095, "기술주"),
+    "UPRO (S&P500 3배)": ("SPY", "UPRO", 0.0091, "미국 대형주 전체"),
+    "TNA (소형주 3배)": ("IWM", "TNA", 0.0108, "미국 소형주"),
+    "FAS (금융 3배)": ("XLF", "FAS", 0.0089, "은행·보험"),
+    "ERX (에너지, 합성 3배)": ("XLE", "ERX", 0.0095, "석유·가스 (실제 ERX는 2020년부터 2배)"),
+    "CURE (헬스케어 3배)": ("XLV", "CURE", 0.0093, "제약·의료"),
+    "DRN (부동산 3배)": ("IYR", "DRN", 0.0099, "리츠"),
+    "금 (합성 3배)": ("GLD", "UGL", 0.0095, "금 (실제 UGL은 2배)"),
+}
 
 
 def trend_signal(underlying: pd.Series, fast: int = 50, slow: int = 200) -> pd.Series:
@@ -5119,7 +5133,7 @@ class _PlanAcct:
 
 
 def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = None, splits: int = 60,
-             target: float = 0.10, fee: float = 0.0025, extra_max: int = 2, months: int = 24) -> dict:
+             target: float = 0.10, fee: float = 0.0025, extra_max: int = 2, months: int = 24, keep: bool = False) -> dict:
     """plan: 'A' = 40분할 1계좌 + 익절 2번마다 새 돈 1로 계좌 추가(최대 8)
              'D' = 60분할 SOXL 1계좌(고정) + QQQ 1 적립
              'G' = D + 추세 켜짐이면 SOXL 계좌를 새로 최대 extra_max개 더(1씩), 꺼지면 그 계좌를 정리해 대기금으로.
@@ -5205,9 +5219,32 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
         dep[i] = deposited
     net = eq - dep
     ratio = eq / dep
+    out = {"final": float(ratio[-1]), "net": float(net[-1]), "worst_net": float(net.min()), "min": float(ratio.min()),
+           "ruin": bool(ratio.min() <= 0.2), "deposited": float(deposited), "max_accounts": int(peak_n),
+           "mdd": float((eq / np.maximum.accumulate(eq) - 1).min())}
+    if keep:
+        out["eq"], out["dep"], out["idx"] = eq, dep, idx
+    return out
+
+
+def sim_two_sets(lev1: pd.Series, base1: pd.Series, on1: pd.Series, lev2: pd.Series, base2: pd.Series, on2: pd.Series,
+                 plan: str = "H") -> dict:
+    """두 세트를 같은 기간에 나란히: 세트마다 H안(무한매수 1 + QQQ 1 + 대기금 2, 추세는 각자 기초지수).
+    합친 평가금·넣은 돈으로 배수·순이익·최악 순손실·낙폭을 계산 (단위: 세트 1개 = 4)."""
+    idx = lev1.dropna().index.intersection(lev2.dropna().index).intersection(base1.dropna().index).intersection(base2.dropna().index)
+    if len(idx) < 60:
+        return {}
+    a = sim_plan(lev1.reindex(idx), base1.reindex(idx), plan, on1, keep=True)
+    b = sim_plan(lev2.reindex(idx), base2.reindex(idx), plan, on2, keep=True)
+    if not a or not b:
+        return {}
+    eq, dep = a["eq"] + b["eq"], a["dep"] + b["dep"]
+    net, ratio = eq - dep, eq / dep
+    worst_i = int(np.argmin(net))
     return {"final": float(ratio[-1]), "net": float(net[-1]), "worst_net": float(net.min()), "min": float(ratio.min()),
-            "ruin": bool(ratio.min() <= 0.2), "deposited": float(deposited), "max_accounts": int(peak_n),
-            "mdd": float((eq / np.maximum.accumulate(eq) - 1).min())}
+            "ruin": bool(ratio.min() <= 0.2), "deposited": float(dep[-1]), "mdd": float((eq / np.maximum.accumulate(eq) - 1).min()),
+            "net1": a["net"], "net2": b["net"],
+            "both_down": bool(a["eq"][worst_i] < a["dep"][worst_i] and b["eq"][worst_i] < b["dep"][worst_i])}
 
 
 # ==========================================================================

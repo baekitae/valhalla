@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.30-12"
+REQUIRED_CORE_VERSION = "2026.11.30-13"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -4262,6 +4262,54 @@ def render_stress(st_: dict) -> None:
                    "AI 요원은 이 시험에 아직 넣지 않았어요(요원은 실제 SOXL 데이터로만 학습돼 합성 구간 적용이 추정이 돼요).")
 
 
+def render_second_set(pct, share) -> None:
+    """두 번째 세트(4,000만)를 SOXL로 한 번 더 vs 다른 3배 ETF — 같은 H안 구조, 같은 날 시작."""
+    sd = load_settings(core.SECOND_KEY, backend()) or {}
+    sets = sd.get("sets") or {}
+    st.caption("첫 세트 = SOXL H안(무한매수 1,000만 + QQQ 1,000만 + 대기금 2,000만, 반도체 지수 추세). "
+               "두 번째 세트 = 같은 H안 구조에 종목만 바꿈(추세는 그 종목 기초지수의 200일선). 두 세트 합계 8,000만 기준이에요.")
+    if not sets:
+        st.caption("아직 결과가 없어요. GitHub Actions '두 번째 세트 비교'를 돌리면 채워져요.")
+        return
+    won = lambda u: "—" if u is None else f"{u * 1000:,.0f}만"
+    base = next((x for k, x in sets.items() if k.startswith("SOXL")), {})
+    rows = []
+    for k, x in sets.items():
+        rows.append({"두 번째 세트": k, "SOXL과 같이 움직임": f"{x.get('corr', 0):.2f}",
+                     "반도체 급락일 상관": f"{x.get('corr_down', 0):.2f}",
+                     "반도체 -10% 달의 평균": pct(x.get("bad_month_mean")),
+                     "손실로 끝난 비율": share(x.get("loss_share")), "2년 중간 결과": pct((x.get("median_final") or 1) - 1),
+                     "나쁜 5%": pct((x.get("p5_final") or 1) - 1), "전멸": share(x.get("ruin_share")),
+                     "순이익 중간": won(x.get("median_net")), "보통 최대 손실": won(x.get("median_worst_net")),
+                     "나쁜 5% 최대 손실": won(x.get("p5_worst_net")), "최악 손실": won(x.get("worst_net")),
+                     "두 세트 동시 손실": share(x.get("both_down_share")),
+                     "지금 추세": "켜짐" if x.get("trend_on_now") else "꺼짐", "비교 시작": x.get("from")})
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    if base:
+        better = [k for k, x in sets.items() if not k.startswith("SOXL")
+                  and (x.get("p5_worst_net") or -99) > (base.get("p5_worst_net") or -99)
+                  and (x.get("median_net") or 0) >= 0.7 * (base.get("median_net") or 0)]
+        st.markdown("**기준 통과 (나쁜 5% 최대 손실이 SOXL 두 세트보다 얕고, 순이익 중간은 70% 이상)**: "
+                    + (", ".join(better) if better else "없음"))
+    cr_rows = []
+    for k, x in sets.items():
+        for cname, v in (x.get("crises") or {}).items():
+            cr_rows.append({"두 번째 세트": k, "위기": cname, "최대 손실": won(v.get("worst_net")), "2년 뒤 순이익": won(v.get("net")),
+                            "SOXL 세트": won(v.get("net1")), "두 번째 세트 몫": won(v.get("net2"))})
+    if cr_rows:
+        with st.expander("위기 구간별 (2년)"):
+            cdf = pd.DataFrame(cr_rows)
+            st.dataframe(cdf.pivot(index="두 번째 세트", columns="위기", values="최대 손실"), width="stretch")
+            st.caption("칸 = 그 위기에서 시작했을 때 두 세트 합계의 최대 순손실(평가 − 넣은 돈).")
+            st.dataframe(cdf, hide_index=True, width="stretch")
+    re_rows = [{"두 번째 세트": k, "실제 ETF": x.get("etf"), **{p: won(v.get("net")) for p, v in (x.get("real") or {}).items()},
+                "합성 검증(상관)": f"{(x.get('validation') or {}).get('corr', 0):.3f}"} for k, x in sets.items()]
+    with st.expander("실제 ETF 가격으로 (최근)"):
+        st.dataframe(pd.DataFrame(re_rows), hide_index=True, width="stretch")
+    st.caption(f"롤링 = 2000년(또는 자료 시작)부터 21거래일마다 2년씩. 합성 3배 = 기초지수 하루 수익률 × 3 − 비용 − 2×단기금리. "
+               f"ERX·금은 실제 ETF가 2배라 3배 합성 결과와 실제가 달라요. 계산 {sd.get('run_at', '')}.")
+
+
 def render_stress_plans(sp: dict) -> None:
     """2027 계획 시뮬레이션 3가지."""
     section("2027 계획 시뮬레이션", "같은 합성 데이터(2000~)로 ① 계좌를 늘리는 방식 ② 분할 수 ③ 1배 상품 섞기를 비교했어요. "
@@ -4273,7 +4321,9 @@ def render_stress_plans(sp: dict) -> None:
     share = lambda x: "—" if x is None else f"{x * 100:.0f}%"
     won = lambda u: "—" if u is None else f"{u * 1000:,.0f}만"
     tabs = st.tabs(["④ 최종 비교 · 2026 방식 vs 2027 조합", "① 계좌 늘리기 vs 고정", "② 분할 수", "③ 1배 상품 섞기",
-                    "⑤ 매달 수익 구조 (QQQ 무한매수)", "⑥ 추세 확인될 때만 키우기 (G·H안)"])
+                    "⑤ 매달 수익 구조 (QQQ 무한매수)", "⑥ 추세 확인될 때만 키우기 (G·H안)", "⑦ 두 번째 세트 비교"])
+    with tabs[6]:
+        render_second_set(pct, share)
     with tabs[5]:
         tr = (load_settings(core.TREND_KEY, backend()) or {}).get("plans") or {}
         if tr:
