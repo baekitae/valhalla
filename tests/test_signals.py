@@ -783,3 +783,16 @@ def test_carry_buy_and_five_day_eval():
     a = core.apply_principles(amt)
     assert (a["판정"] == "5일 평균").all() and a["eval_krw"].iloc[-1] == 100_000
     assert core.check_buy_principle(a, 0, 0)["share_ok"] == 100.0
+
+
+def test_carry_allows_two_shares_with_five_day_cap():
+    j = pd.DataFrame([
+        {"Date": "2026-12-14", "Time": "08:00:00", "Account": "9801", "Ticker": "SOXL", "Action": "Sell", "Qty": 38, "Price": 40, "Format": "3row"},
+        {"Date": "2026-12-15", "Time": "08:00:00", "Account": "9801", "Ticker": "SOXL", "Action": "Buy", "Qty": 1, "Price": 78.2, "Format": "3row"},
+    ])
+    c = core.carry_buy(78.2, 1343, 170_000, j, "9801", "2026-12-16", hard=200_000, always=True)   # 1주 ≈10.5만, 적립 ≈23.5만
+    assert c["qty"] == 2 and c["five_day"]
+    amt = pd.DataFrame([{"Account": "A", "Date": "2026-12-15", "Ticker": "SOXL", "usd": 78.2, "qty": 1, "krw": 105_000},
+                        {"Account": "A", "Date": "2026-12-16", "Ticker": "SOXL", "usd": 156.4, "qty": 2, "krw": 210_000}])
+    a = core.apply_principles(amt)
+    assert a["판정"].iloc[-1] == "5일 평균" and core.check_buy_principle(a, 0, 0)["share_ok"] == 100.0

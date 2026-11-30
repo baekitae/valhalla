@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.30-11"
+CORE_VERSION = "2026.11.30-12"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -3265,6 +3265,10 @@ def apply_principles(amounts: pd.DataFrame, history: list | None = None) -> pd.D
     a["eval_krw"] = a["krw"].astype(float)
     a["판정"] = "하루"
     carry = a["px_krw"] > a["tgt"] if "qty" in a else pd.Series(False, index=a.index)
+    # 적립 방식 기간: 적립금으로 하루 최대를 넘겨 산 날(예: 1주 10.5만 × 2주)도 5거래일 평균으로
+    flag = pd.Series([bool(p.get("carry")) for p in ps], index=a.index)
+    one_extra = (a["krw"] > a["hard"]) & ((a["krw"] - a["px_krw"]) < a["tgt"])   # 1주 더 산 날 (빼면 목표 미만)
+    carry = carry | (flag & one_extra.fillna(False))
     if carry.any():
         a["_d"] = pd.to_datetime(a["Date"])
         for i in a.index[carry]:
@@ -5343,11 +5347,23 @@ def carry_buy(price_usd: float, fx: float, target: float, journal: pd.DataFrame,
     if budget:
         bal = min(bal, max(0.0, budget - spent))
     q = int(bal // px_krw)
-    if hard and px_krw <= hard:
-        q = min(q, int(hard // px_krw))
-    elif hard and px_krw > hard:
-        q = min(q, 1)
+    five = False
+    if hard:
+        lo = t - pd.offsets.BDay(4)
+        recent = buys[(pd.to_datetime(buys["Date"]) >= lo) & (pd.to_datetime(buys["Date"]) < t)] if len(buys) else buys
+        recent_krw = float((recent["Qty"].astype(float) * recent["Price"].astype(float)).sum()) * fx if len(recent) else 0.0
+        daily_q = int(hard // px_krw) if px_krw <= hard else 1
+        if q > daily_q:
+            if daily_q * px_krw < target:
+                # 하루 최대로는 목표에 못 미치는 가격(예: 1주 10.5만 → 하루 1주뿐): 적립금이 있으면 1주 더,
+                # 단 최근 5거래일 평균은 최대 이하
+                q5 = int(max(0.0, 5 * hard - recent_krw) // px_krw)
+                q_new = max(daily_q, min(q, daily_q + 1, q5))
+            else:
+                q_new = daily_q
+            five = q_new > daily_q
+            q = q_new
     nxt = 0 if q else int(np.ceil((px_krw - bal) / target)) if target else 0
-    return {"qty": q, "balance": bal, "px_krw": px_krw, "next_in": nxt, "krw": round(q * px_krw),
-            "text": (f"적립 {bal:,.0f}원 → 오늘 {q}주 (≈{q * px_krw:,.0f}원)" if q else
+    return {"qty": q, "balance": bal, "px_krw": px_krw, "next_in": nxt, "krw": round(q * px_krw), "five_day": five,
+            "text": (f"적립 {bal:,.0f}원 → 오늘 {q}주 (≈{q * px_krw:,.0f}원)" + (" · 5일 평균 판정" if five else "") if q else
                      f"적립 {bal:,.0f}원 < 1주 {px_krw:,.0f}원 → 오늘은 쉬기 (약 {nxt}일 뒤)")}

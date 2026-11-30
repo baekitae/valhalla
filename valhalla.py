@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.30-11"
+REQUIRED_CORE_VERSION = "2026.11.30-12"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -2082,7 +2082,7 @@ def render_principle_watch(plan: dict, journal: pd.DataFrame) -> None:
     st.dataframe(pm.style.apply(_hl, axis=1).format({"준수율(%)": "{:.1f}", "계좌당 하루 평균(원)": "{:,.0f}", "하루 합계 평균(원)": "{:,.0f}"}),
                  hide_index=True, width="stretch")
     st.caption(f"준수 = 계좌별 하루 매수가 그날 원칙의 최대 이하 (2026-11까지 30만 · 2026-12부터 H안 20만, 지금 원칙 목표 {tgt:,.0f} · 최대 {mx:,.0f}원). "
-               "적립 방식은 하루 최대 안에서만 사니 하루 기준으로 채점하고, 1주가 하루 목표보다 비싸서 하루씩 건너뛰며 사는 날만 그 계좌의 최근 5거래일 평균으로 채점해요. "
+               "1주가 하루 목표보다 비싸 건너뛰며 산 날, 그리고 적립 방식 기간(2026-12~)에 적립금으로 하루 최대를 넘겨 산 날은 그 계좌의 최근 5거래일 평균으로 채점해요. "
                "금액은 그날 서울외국환중개 기준환율로 환산했어요. "
                "빨간 줄 = 준수율 80% 미만이거나 계좌 수가 늘어난 달. ✅ 외부 확인: 키움 '해외주식 체결내역'의 일별 매수 금액.")
     st.divider()
