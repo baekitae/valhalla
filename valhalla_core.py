@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.30-22"
+CORE_VERSION = "2026.11.30-23"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -5093,6 +5093,7 @@ def sim_combo(lev_price: pd.Series, base_price: pd.Series, mode: str = "fixed", 
 TREND_KEY = "stress_trend"
 SECOND_KEY = "stress_second"
 SCOUT_KEY = "set_scout"
+ROBUST_KEY = "robust_check"
 # 세트 후보 발굴 목록: 이름 → (기초 야후 코드, 실제 ETF, 배수, 연 비용, 분류)
 SCOUT_UNIVERSE = {
     "SOXL 반도체 3배": ("^SOX", "SOXL", 3, 0.0095, "반도체"),
@@ -5147,13 +5148,15 @@ def trend_signal(underlying: pd.Series, fast: int = 50, slow: int = 200) -> pd.S
 
 
 class _PlanAcct:
-    __slots__ = ("cash", "qty", "cost", "buys", "unit", "base", "safe")
+    __slots__ = ("cash", "qty", "cost", "buys", "unit", "base", "safe", "real")
 
     def __init__(self, cash: float, splits: int):
         self.cash, self.qty, self.cost, self.buys, self.unit, self.base, self.safe = cash, 0.0, 0.0, 0, cash / splits, cash, 0.0
+        self.real = 0.0
 
     def step(self, px: float, splits: int, target: float, fee: float, fixed: bool) -> None:
         if self.qty > 0 and px >= self.cost / self.qty * (1 + target):
+            self.real += self.qty * px * (1 - fee) - self.cost
             self.cash += self.qty * px * (1 - fee)
             self.qty = self.cost = 0.0
             self.buys = 0
@@ -5194,6 +5197,7 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
     if alt is not None:
         aon = (alt_on.reindex(idx).fillna(False).values if alt_on is not None else np.ones(len(idx), bool))
     hold_a, n_sw = 0.0, 0
+    hq_cost, ha_cost, res_real = 0.0, 0.0, 0.0
     onv = on.reindex(idx).fillna(False).values if on is not None else np.zeros(len(idx), bool)
     sp = 40 if plan == "A" else splits
     accts = [_PlanAcct(1.0, sp)]
@@ -5210,7 +5214,7 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
         deposited += 1.0
     extra: list = []
     tranche = 0.0
-    eq, dep = np.empty(len(idx)), np.empty(len(idx))
+    eq, dep, rz = np.empty(len(idx)), np.empty(len(idx)), np.empty(len(idx))
     for i, px in enumerate(lp):
         q0 = accts[0].qty
         accts[0].step(px, sp, target, fee, fixed=(plan != "A"))
@@ -5253,11 +5257,13 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
                 new_in, deposited, pool = extra_max, deposited + extra_max, float(extra_max)
             if hold_q > 0 and want != "main":
                 pool += hold_q * rp[i] * (1 - fee)
-                hold_q, tranche = 0.0, 0.0
+                res_real += hold_q * rp[i] * (1 - fee) - hq_cost
+                hold_q, tranche, hq_cost = 0.0, 0.0, 0.0
                 n_sw += 1
             if hold_a > 0 and want != "alt":
                 pool += hold_a * ap[i] * (1 - fee)
-                hold_a, tranche = 0.0, 0.0
+                res_real += hold_a * ap[i] * (1 - fee) - ha_cost
+                hold_a, tranche, ha_cost = 0.0, 0.0, 0.0
                 n_sw += 1
             if want and pool > 1e-9:
                 if tranche <= 0:
@@ -5265,8 +5271,10 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
                 spend = min(pool, tranche)
                 if want == "main":
                     hold_q += spend * (1 - fee) / rp[i]
+                    hq_cost += spend
                 else:
                     hold_a += spend * (1 - fee) / ap[i]
+                    ha_cost += spend
                 pool -= spend
             if not want:
                 tranche = 0.0
@@ -5288,13 +5296,14 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
         eq[i] = (sum(a.value(px) for a in accts + extra) + pool + q_eq[i] + hold_q * (rp[i] if plan == "H" else px) + acc_cash + acc_q * px
                  + h_cash + (hold_a * ap[i] if ap is not None else 0.0))
         dep[i] = deposited
+        rz[i] = sum(a.real for a in accts + extra) + res_real
     net = eq - dep
     ratio = eq / dep
     out = {"final": float(ratio[-1]), "net": float(net[-1]), "worst_net": float(net.min()), "min": float(ratio.min()),
            "ruin": bool(ratio.min() <= 0.2), "deposited": float(deposited), "max_accounts": int(peak_n),
            "mdd": float((eq / np.maximum.accumulate(eq) - 1).min()), "switches": int(n_sw)}
     if keep:
-        out["eq"], out["dep"], out["idx"] = eq, dep, idx
+        out["eq"], out["dep"], out["idx"], out["realized"] = eq, dep, idx, rz
     return out
 
 
@@ -5308,7 +5317,7 @@ def stagger_start(lev: pd.Series, splits: int = 60, at: int = 30, target: float 
     return None
 
 
-def sim_multi_sets(base: pd.Series, sets: list, plan: str = "H", at: int = 30) -> dict:
+def sim_multi_sets(base: pd.Series, sets: list, plan: str = "H", at: int = 30, keep: bool = False) -> dict:
     """여러 세트를 나란히. sets = [{"lev": 시세, "on": 추세, "reserve_days": 1|20, "stagger": bool}, ...]
     stagger=True면 바로 앞 세트가 (자기 시작 이후) 무한매수 at회째 산 다음 날 시작. 세트 1개 = 4."""
     idx = base.dropna().index
@@ -5319,6 +5328,7 @@ def sim_multi_sets(base: pd.Series, sets: list, plan: str = "H", at: int = 30) -
     if len(idx) < 60:
         return {}
     starts, eq, dep, nets = [], np.zeros(len(idx)), np.zeros(len(idx)), []
+    rz = np.zeros(len(idx))
     for j, x in enumerate(sets):
         k = 0
         if j and x.get("stagger"):
@@ -5337,11 +5347,12 @@ def sim_multi_sets(base: pd.Series, sets: list, plan: str = "H", at: int = 30) -
             return {}
         eq[k:] += r["eq"]
         dep[k:] += r["dep"]
+        rz[k:] += r["realized"]
         nets.append(r["net"])
     net, ratio = eq - dep, eq / dep
     return {"final": float(ratio[-1]), "net": float(net[-1]), "worst_net": float(net.min()), "min": float(ratio.min()),
             "ruin": bool(ratio.min() <= 0.2), "deposited": float(dep[-1]), "mdd": float((eq / np.maximum.accumulate(eq) - 1).min()),
-            "nets": nets, "starts": starts}
+            "nets": nets, "starts": starts, **({"eq": eq, "dep": dep, "realized": rz, "idx": idx} if keep else {})}
 
 
 def scout_rank(cands: dict, rules: dict | None = None) -> dict:
@@ -5390,6 +5401,45 @@ def scout_rank(cands: dict, rules: dict | None = None) -> dict:
         extra.append("지금 추세 켜짐" if x.get("trend_on_now") else "지금 추세 꺼짐 (켜질 때 시작)")
         out[k] = {"rank": i, "struct": sk, "score": float(sc), "note": f"추천 {i}위 · {names[sk]} · " + " · ".join(extra)}
     return out
+
+
+def after_tax_krw(eq: np.ndarray, dep: np.ndarray, realized: np.ndarray, idx: pd.DatetimeIndex, fx: pd.Series | None = None,
+                  unit_krw: float = 10_000_000, rate: float = 0.22, deduction_krw: float = 2_500_000, fx_cost: float = 0.002) -> dict:
+    """달러 단위 시뮬레이션 → 원화 · 세금 · 환전 비용.
+    · 단위 1 = 시작일 환율로 1,000만 원어치 달러. 원화 가치 = 단위 × 그날 환율/시작 환율.
+    · 넣은 돈(원) = 들어간 날 환율로 환산 + 환전 비용(fx_cost). 끝에 원화로 바꿀 때도 환전 비용.
+    · 양도세: 해마다 실현 이익(그날 환율로 원화) 합계에서 250만 공제 뒤 22% → 다음 해 5월에 평가금에서 빠짐(재투자 못 함).
+    돌려주는 것: 원화 기준 최종 순이익·최악 순손실(단위 = 1,000만 원)·낸 세금·세전 순이익."""
+    n = len(idx)
+    f = (fx.reindex(idx).ffill().bfill().values if fx is not None and len(fx) else np.ones(n))
+    f0 = f[0]
+    r = f / f0
+    d_dep = np.diff(np.concatenate([[0.0], dep]))
+    dep_krw = np.cumsum(d_dep * r * (1 + fx_cost))
+    d_real = np.diff(np.concatenate([[0.0], realized])) * r
+    years = idx.year
+    tax_paid = np.zeros(n)
+    ded = deduction_krw / unit_krw
+    for y in np.unique(years):
+        g = d_real[years == y].sum()
+        t = rate * max(0.0, g - ded)
+        if t <= 0:
+            continue
+        pay_day = pd.Timestamp(f"{y + 1}-05-31")
+        pos = idx.searchsorted(pay_day)
+        if pos < n:
+            tax_paid[pos] += t
+        else:
+            tax_paid[-1] += t                         # 기간이 끝나면 낼 세금으로 빼기
+    cum_tax = np.cumsum(tax_paid)
+    val_krw = eq * r - cum_tax
+    net = val_krw - dep_krw
+    net_exit = val_krw[-1] * (1 - fx_cost) - dep_krw[-1]
+    pre = eq * r - dep_krw
+    return {"net": float(net_exit), "worst_net": float(net.min()), "tax": float(cum_tax[-1]), "pre_tax_net": float(pre[-1]),
+            "final": float((val_krw[-1] * (1 - fx_cost)) / dep_krw[-1]) if dep_krw[-1] else float("nan"),
+            "min": float((val_krw / np.where(dep_krw > 0, dep_krw, np.nan))[dep_krw > 0].min()) if (dep_krw > 0).any() else float("nan"),
+            "fx_change": float(r[-1] - 1)}
 
 
 def sim_two_sets(lev1: pd.Series, base1: pd.Series, on1: pd.Series, lev2: pd.Series, base2: pd.Series, on2: pd.Series,

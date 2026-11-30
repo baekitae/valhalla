@@ -924,3 +924,23 @@ def test_signals_job_overdue_weekend():
     # 화 16:00까지 기록 없으면 놓침
     assert core.signals_job_overdue(T("2026-11-28 13:02"), T("2026-12-01 16:00"))
     assert not core.signals_job_overdue(T("2026-12-01 13:10"), T("2026-12-01 16:00"))
+
+
+def test_after_tax_krw():
+    idx = pd.bdate_range("2024-01-02", "2026-12-31")
+    n = len(idx)
+    eq = np.linspace(1.0, 2.0, n)
+    dep = np.ones(n)
+    realized = np.zeros(n)
+    realized[idx.searchsorted(pd.Timestamp("2024-06-03")):] = 0.5     # 2024년 실현 이익 0.5 (=500만)
+    r = core.after_tax_krw(eq, dep, realized, idx, None, fx_cost=0.0)
+    assert abs(r["tax"] - 0.22 * (0.5 - 0.25)) < 1e-12 and abs(r["net"] - (1.0 - r["tax"])) < 1e-9
+    fx = pd.Series(np.linspace(1300, 1430, n), idx)                   # 환율 +10%
+    r2 = core.after_tax_krw(eq, dep, np.zeros(n), idx, fx, fx_cost=0.0)
+    assert abs(r2["net"] - (2.0 * 1.1 - 1.0)) < 1e-6 and r2["tax"] == 0
+    # 실현 기록이 시뮬레이션에서 쌓이는지
+    q = pd.Series(np.cumprod(1 + np.random.default_rng(3).normal(0.0004, 0.01, n)), idx)
+    u = pd.Series(np.cumprod(1 + np.random.default_rng(4).normal(0.0006, 0.02, n)), idx)
+    s = core.synth_leveraged(u, 3, 0.0095, 0.02)
+    k = core.sim_plan(s, q, "H", core.trend_signal(u), keep=True)
+    assert k["realized"][-1] != 0

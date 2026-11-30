@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.30-22"
+REQUIRED_CORE_VERSION = "2026.11.30-23"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -4548,6 +4548,43 @@ def render_scout(pct, share) -> None:
     st.caption(f"계산 {sc.get('run_at', '')}. 2배 상품(금·은·에너지·원유·금광)은 실제 배수(2배)로 합성했어요.")
 
 
+def render_robust(pct, share) -> None:
+    """세금·환전·환율 넣은 원화 성적 · 앞 구간으로 고르고 뒤 구간 시험 · 추세 기준 민감도."""
+    rb = load_settings(core.ROBUST_KEY, backend()) or {}
+    if not rb:
+        st.caption("아직 결과가 없어요. GitHub Actions '규칙 검증'을 돌리면 채워져요.")
+        return
+    won = lambda u: "—" if u is None else f"{u * 1000:,.0f}만"
+    full, wf, sens = rb.get("full") or {}, rb.get("walk_forward") or {}, rb.get("sensitivity") or {}
+    a = rb.get("assumptions") or {}
+    st.markdown("**1. 세금·환전·환율을 넣은 원화 기준 성적** (2년씩 굴린 창, 중간값)")
+    st.dataframe(pd.DataFrame([{"구성": k, "넣는 돈": won(m.get("deposited")),
+                                "순이익 중간 (세전·달러)": won(m.get("pre_median_net")), "순이익 중간 (세후·원화)": won(m.get("median_net")),
+                                "낸 세금 중간": won(m.get("median_tax")), "나쁜 5% 손실 (세전)": won(m.get("pre_p5_worst")),
+                                "나쁜 5% 손실 (세후·원화)": won(m.get("p5_worst")), "최악 (세후·원화)": won(m.get("worst")),
+                                "손실로 끝난 비율 (세후)": share(m.get("loss_share"))} for k, m in full.items()]),
+                 hide_index=True, width="stretch")
+    st.caption(f"양도세 {a.get('tax_rate', 0.22) * 100:.0f}% (해마다 실현 이익 − {a.get('deduction_krw', 2_500_000) / 1e4:,.0f}만 공제, 여러 세트는 공제 하나를 같이 씀, "
+               f"다음 해 5월에 냄) · 환전 비용 {a.get('fx_cost', 0.002) * 100:.1f}%씩 · 원/달러 환율 실제 경로(FRED). "
+               "QQQ는 팔지 않아 세금이 없다고 봤어요(끝에 팔면 그때 세금).")
+    st.markdown("**2. 앞 구간으로 고르고 뒤 구간에 시험** (점수 = 세후 순이익 중간 + 나쁜 5% 손실의 절반)")
+    for g, w in wf.items():
+        names = list((w.get("train_rank") or {}).keys())
+        st.dataframe(pd.DataFrame([{"구성": k, "앞 구간 (2005~2013 시작) 순위": w["train_rank"][k], "뒤 구간 (2016~ 시작) 순위": w["test_rank"][k],
+                                    "전체 세전 순위": (w.get("pre_rank") or {}).get(k), "전체 세후 순위": (w.get("after_rank") or {}).get(k)}
+                                   for k in names]).sort_values("앞 구간 (2005~2013 시작) 순위"), hide_index=True, width="stretch")
+        rc = w.get("rank_corr")
+        st.caption(f"{g}: 앞 구간 1등 '{w.get('pick')}' → 뒤 구간 {w.get('pick_test_rank')}등"
+                   + (f" · 두 구간 순위 상관 {rc:+.2f} (1에 가까울수록 과거 1등이 미래에도 잘함)" if rc is not None else ""))
+    st.markdown("**3. 추세 기준 바꿔 보기** (세후·원화 순이익 중간 / 나쁜 5% 손실)")
+    if sens:
+        names = list(next(iter(sens.values())).keys())
+        st.dataframe(pd.DataFrame({key: {n: f"{won(v[n].get('median_net'))} / {won(v[n].get('p5_worst'))}" for n in names}
+                                   for key, v in sens.items()}), width="stretch")
+        st.caption("열 = 50일선/200일선 같은 추세 기준. 지금 쓰는 건 50/200. 기준을 바꿔도 순서가 비슷하면 우연이 아니라는 뜻이에요.")
+    st.caption(f"{rb.get('from', '')}부터 · 계산 {rb.get('run_at', '')}")
+
+
 def render_second_set(pct, share) -> None:
     """두 번째 세트(4,000만)를 SOXL로 한 번 더 vs 다른 3배 ETF — 같은 H안 구조, 같은 날 시작."""
     sd = load_settings(core.SECOND_KEY, backend()) or {}
@@ -4647,7 +4684,10 @@ def render_stress_plans(sp: dict) -> None:
     share = lambda x: "—" if x is None else f"{x * 100:.0f}%"
     won = lambda u: "—" if u is None else f"{u * 1000:,.0f}만"
     tabs = st.tabs(["④ 최종 비교 · 2026 방식 vs 2027 조합", "① 계좌 늘리기 vs 고정", "② 분할 수", "③ 1배 상품 섞기",
-                    "⑤ 매달 수익 구조 (QQQ 무한매수)", "⑥ 추세 확인될 때만 키우기 (G·H안)", "⑦ 두 번째 세트 비교"])
+                    "⑤ 매달 수익 구조 (QQQ 무한매수)", "⑥ 추세 확인될 때만 키우기 (G·H안)", "⑦ 두 번째 세트 비교",
+                    "⑧ 규칙 검증 (세금·환율 · 과적합 · 기준)"])
+    with tabs[7]:
+        render_robust(pct, share)
     with tabs[6]:
         render_second_set(pct, share)
         render_scout(pct, share)
