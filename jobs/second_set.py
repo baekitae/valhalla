@@ -2,6 +2,7 @@
 
 첫 세트 = SOXL H안(무한매수 1,000만 + QQQ 1,000만 + 대기금 2,000만, 반도체 지수 추세).
 두 번째 세트 = 같은 H안 구조, 종목만 후보로 바꿈(추세는 그 종목 기초지수의 200일선).
+SOXL 두 번째 세트 시점 엇갈리기(같은 날 / 30회차 / 30회차+대기금 20일 나눠 사기)도 함께.
 결과 → valhalla_portfolio_settings 'stress_second'."""
 from __future__ import annotations
 
@@ -103,9 +104,46 @@ def main() -> int:
         }
         print(name, {k: out[name][k] for k in ("from", "corr", "corr_down", "loss_share", "median_final", "ruin_share",
                                               "median_net", "p5_worst_net", "both_down_share")}, valid)
+    # === SOXL 두 번째 세트: 시점 엇갈리기 3가지 ===
+    variants = {"① 같은 날 시작": (None, 1), "② 첫 세트 30회차쯤 시작": (30, 1),
+                "③ 30회차 시작 + 대기금 20거래일에 나눠 사기": (30, 20)}
+    idx = s1.index[s1.index >= "2000-01-01"].intersection(qqq.index)
+    a1, b = s1.reindex(idx), qqq.reindex(idx)
+    stagger = {}
+    for vname, (at, rd) in variants.items():
+        rows = []
+        for st0 in range(0, len(idx) - 504, 21):
+            sl = slice(st0, st0 + 504)
+            r = core.sim_two_sets(a1.iloc[sl], b.iloc[sl], on1, a1.iloc[sl], b.iloc[sl], on1, start2_at=at, reserve_days2=rd)
+            if r:
+                rows.append(r)
+        df = pd.DataFrame(rows)
+        cr = {}
+        for cname in CRISIS_USE:
+            seg = idx[idx >= CRISES[cname]][:504]
+            if len(seg) < 60:
+                continue
+            r = core.sim_two_sets(a1.reindex(seg), b.reindex(seg), on1, a1.reindex(seg), b.reindex(seg), on1, start2_at=at, reserve_days2=rd)
+            cr[cname] = {k: r.get(k) for k in ("final", "net", "worst_net", "start2_day")} if r else {}
+        realr = {}
+        for pname, (p0, p1) in REAL_PERIODS.items():
+            ri = soxl_real.index.intersection(qqq.index)
+            ri = ri[(ri >= p0) & ((ri <= p1) if p1 else True)]
+            r = core.sim_two_sets(soxl_real.reindex(ri), qqq.reindex(ri), on1, soxl_real.reindex(ri), qqq.reindex(ri), on1,
+                                  start2_at=at, reserve_days2=rd)
+            realr[pname] = {k: r.get(k) for k in ("final", "net", "worst_net", "start2_day")} if r else {}
+        stagger[vname] = {"n": int(len(df)), "loss_share": float((df["final"] < 1).mean()), "median_final": float(df["final"].median()),
+                          "p5_final": float(df["final"].quantile(0.05)), "ruin_share": float(df["ruin"].mean()),
+                          "median_net": float(df["net"].median()), "p95_net": float(df["net"].quantile(0.95)),
+                          "median_worst_net": float(df["worst_net"].median()), "p5_worst_net": float(df["worst_net"].quantile(0.05)),
+                          "worst_net": float(df["worst_net"].min()), "median_mdd": float(df["mdd"].median()),
+                          "worst_ratio_p5": float(df["min"].quantile(0.05)),
+                          "median_start2": float(df["start2_day"].median()), "crises": cr, "real": realr}
+        print(vname, {k: stagger[vname][k] for k in ("n", "loss_share", "median_final", "median_net", "median_worst_net",
+                                                     "p5_worst_net", "worst_net", "worst_ratio_p5", "median_start2")}, cr, realr)
     run_at = dt.datetime.utcnow().isoformat(timespec="minutes") + "Z"
     sb.table(core.PORTFOLIO_SETTINGS).upsert({"key": core.SECOND_KEY, "value": r4({"run_at": run_at, "unit_krw": 10_000_000,
-                                                                                  "sets": out})}, on_conflict="key").execute()
+                                                                                  "sets": out, "stagger": stagger})}, on_conflict="key").execute()
     print("두 번째 세트 비교 저장 완료", run_at)
     return 0
 

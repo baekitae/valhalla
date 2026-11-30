@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.30-13"
+CORE_VERSION = "2026.11.30-14"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -5133,7 +5133,8 @@ class _PlanAcct:
 
 
 def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = None, splits: int = 60,
-             target: float = 0.10, fee: float = 0.0025, extra_max: int = 2, months: int = 24, keep: bool = False) -> dict:
+             target: float = 0.10, fee: float = 0.0025, extra_max: int = 2, months: int = 24, keep: bool = False,
+             reserve_days: int = 1) -> dict:
     """plan: 'A' = 40분할 1계좌 + 익절 2번마다 새 돈 1로 계좌 추가(최대 8)
              'D' = 60분할 SOXL 1계좌(고정) + QQQ 1 적립
              'G' = D + 추세 켜짐이면 SOXL 계좌를 새로 최대 extra_max개 더(1씩), 꺼지면 그 계좌를 정리해 대기금으로.
@@ -5157,6 +5158,7 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
         q_eq = _dca_equity(bp, months, fee)
         deposited += 1.0
     extra: list = []
+    tranche = 0.0
     eq, dep = np.empty(len(idx)), np.empty(len(idx))
     for i, px in enumerate(lp):
         q0 = accts[0].qty
@@ -5191,15 +5193,21 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
                 spend = min(acc_cash, 3.0 / 150)
                 acc_q += spend * (1 - fee) / px
                 acc_cash -= spend
-        elif plan == "H":                             # 추세 켜지면 대기금(최대 2)을 SOXL에 한 번에 → 꺼지면 전부 팔기
-            if onv[i] and hold_q == 0:
-                if pool <= 1e-9 and new_in == 0:
+        elif plan == "H":                             # 추세 켜지면 대기금(최대 2)을 SOXL에 (한 번에 또는 reserve_days일에 나눠) → 꺼지면 전부 팔기
+            if onv[i]:
+                if pool <= 1e-9 and hold_q == 0 and new_in == 0:
                     new_in, deposited, pool = extra_max, deposited + extra_max, float(extra_max)
-                hold_q = pool * (1 - fee) / px
-                pool = 0.0
-            elif not onv[i] and hold_q > 0:
-                pool += hold_q * px * (1 - fee)
-                hold_q = 0.0
+                if pool > 1e-9:
+                    if tranche <= 0:
+                        tranche = pool / max(1, reserve_days)
+                    spend = min(pool, tranche)
+                    hold_q += spend * (1 - fee) / px
+                    pool -= spend
+            else:
+                tranche = 0.0
+                if hold_q > 0:
+                    pool += hold_q * px * (1 - fee)
+                    hold_q = 0.0
         elif plan == "G":
             if onv[i] and len(extra) < extra_max:
                 if pool > 1e-9:                       # 정리했던 돈으로 다시 (모자라도 더 넣지 않음)
@@ -5227,23 +5235,41 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
     return out
 
 
+def stagger_start(lev: pd.Series, splits: int = 60, at: int = 30, target: float = 0.10, fee: float = 0.0025) -> int | None:
+    """첫 세트 무한매수 계좌가 (지금 사이클에서) at회째 산 날의 위치. 그 전에 익절하면 다음 사이클에서 다시 셈."""
+    a = _PlanAcct(1.0, splits)
+    for i, px in enumerate(lev.dropna().values):
+        a.step(px, splits, target, fee, fixed=True)
+        if a.buys >= at:
+            return i + 1          # 그다음 거래일에 두 번째 세트 시작
+    return None
+
+
 def sim_two_sets(lev1: pd.Series, base1: pd.Series, on1: pd.Series, lev2: pd.Series, base2: pd.Series, on2: pd.Series,
-                 plan: str = "H") -> dict:
+                 plan: str = "H", start2_at: int | None = None, reserve_days2: int = 1) -> dict:
     """두 세트를 같은 기간에 나란히: 세트마다 H안(무한매수 1 + QQQ 1 + 대기금 2, 추세는 각자 기초지수).
     합친 평가금·넣은 돈으로 배수·순이익·최악 순손실·낙폭을 계산 (단위: 세트 1개 = 4)."""
     idx = lev1.dropna().index.intersection(lev2.dropna().index).intersection(base1.dropna().index).intersection(base2.dropna().index)
     if len(idx) < 60:
         return {}
     a = sim_plan(lev1.reindex(idx), base1.reindex(idx), plan, on1, keep=True)
-    b = sim_plan(lev2.reindex(idx), base2.reindex(idx), plan, on2, keep=True)
+    k = 0
+    if start2_at:
+        k = stagger_start(lev1.reindex(idx), at=start2_at)
+        if k is None or len(idx) - k < 30:
+            return {}
+    b = sim_plan(lev2.reindex(idx[k:]), base2.reindex(idx[k:]), plan, on2, keep=True, reserve_days=reserve_days2)
     if not a or not b:
         return {}
+    pad = np.zeros(k)
+    beq, bdep = np.concatenate([pad, b["eq"]]), np.concatenate([pad, b["dep"]])
+    b = {**b, "eq": beq, "dep": bdep}
     eq, dep = a["eq"] + b["eq"], a["dep"] + b["dep"]
     net, ratio = eq - dep, eq / dep
     worst_i = int(np.argmin(net))
     return {"final": float(ratio[-1]), "net": float(net[-1]), "worst_net": float(net.min()), "min": float(ratio.min()),
             "ruin": bool(ratio.min() <= 0.2), "deposited": float(dep[-1]), "mdd": float((eq / np.maximum.accumulate(eq) - 1).min()),
-            "net1": a["net"], "net2": b["net"],
+            "net1": a["net"], "net2": b["net"], "start2_day": k,
             "both_down": bool(a["eq"][worst_i] < a["dep"][worst_i] and b["eq"][worst_i] < b["dep"][worst_i])}
 
 

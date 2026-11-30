@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.30-13"
+REQUIRED_CORE_VERSION = "2026.11.30-14"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -4306,6 +4306,23 @@ def render_second_set(pct, share) -> None:
                 "합성 검증(상관)": f"{(x.get('validation') or {}).get('corr', 0):.3f}"} for k, x in sets.items()]
     with st.expander("실제 ETF 가격으로 (최근)"):
         st.dataframe(pd.DataFrame(re_rows), hide_index=True, width="stretch")
+    sg = sd.get("stagger") or {}
+    if sg:
+        st.markdown("**SOXL로 두 번째 세트를 만든다면 · 시작 시점 엇갈리기**")
+        rows = []
+        for k, x in sg.items():
+            rl = x.get("real") or {}
+            rows.append({"방식": k, "손실로 끝난 비율": share(x.get("loss_share")), "2년 중간 결과": pct((x.get("median_final") or 1) - 1),
+                         "가장 깊이 빠졌을 때 (나쁜 5%)": pct((x.get("worst_ratio_p5") or 1) - 1),
+                         "순이익 중간": won(x.get("median_net")), "보통 최대 손실": won(x.get("median_worst_net")),
+                         "나쁜 5% 최대 손실": won(x.get("p5_worst_net")), "최악 손실": won(x.get("worst_net")),
+                         "두 번째 세트 시작(거래일, 중간)": f"{x.get('median_start2') or 0:.0f}일 뒤",
+                         **{f"실제 {n}": won(v.get("net")) for n, v in rl.items()}})
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        crs = {k: {c: won((v or {}).get("worst_net")) for c, v in (x.get("crises") or {}).items()} for k, x in sg.items()}
+        st.dataframe(pd.DataFrame(crs).T, width="stretch")
+        st.caption("위 표 = 위기에서 시작했을 때 두 세트 합계 최대 순손실. ②·③은 두 번째 세트 돈이 늦게 들어가는 만큼 손실도 이익도 작아질 수 있어서, "
+                   "'가장 깊이 빠졌을 때'(넣은 돈 대비 %)도 같이 보세요.")
     st.caption(f"롤링 = 2000년(또는 자료 시작)부터 21거래일마다 2년씩. 합성 3배 = 기초지수 하루 수익률 × 3 − 비용 − 2×단기금리. "
                f"ERX·금은 실제 ETF가 2배라 3배 합성 결과와 실제가 달라요. 계산 {sd.get('run_at', '')}.")
 

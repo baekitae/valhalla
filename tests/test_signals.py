@@ -808,3 +808,19 @@ def test_two_sets_same_equals_double():
     r = core.sim_two_sets(s.iloc[:504], q.iloc[:504], on, s.iloc[:504], q.iloc[:504], on)
     one = core.sim_plan(s.iloc[:504], q.iloc[:504], "H", on)
     assert r["deposited"] == 2 * one["deposited"] and abs(r["net"] - 2 * one["net"]) < 1e-9
+
+
+def test_stagger_and_reserve_split():
+    idx = pd.bdate_range("2001-01-01", periods=600)
+    rng = np.random.default_rng(7)
+    u = pd.Series(np.cumprod(1 + rng.normal(0.0005, 0.02, 600)), idx)
+    q = pd.Series(np.cumprod(1 + rng.normal(0.0004, 0.01, 600)), idx)
+    s = core.synth_leveraged(u, 3, 0.0095, 0.02)
+    on = core.trend_signal(u)
+    k = core.stagger_start(s, at=30)
+    assert k is not None and k >= 30
+    r = core.sim_two_sets(s.iloc[:504], q.iloc[:504], on, s.iloc[:504], q.iloc[:504], on, start2_at=30, reserve_days2=20)
+    assert r and r["start2_day"] >= 30 and r["deposited"] <= 8
+    h1 = core.sim_plan(s, q, "H", on)
+    h20 = core.sim_plan(s, q, "H", on, reserve_days=20)
+    assert h1["deposited"] == h20["deposited"] and h1["net"] != h20["net"]
