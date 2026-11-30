@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.30-18"
+REQUIRED_CORE_VERSION = "2026.11.30-19"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -1501,6 +1501,39 @@ def load_trend_state() -> dict:
     return core.trend_state(df["Close"]) if df is not None and not df.empty else {}
 
 
+def load_gold_state() -> dict:
+    """금(GLD) 추세 — 반도체와 같은 규칙 (종가 > 200일선 그리고 50일선 > 200일선)."""
+    df = load_long("GLD", "2y", True)
+    if df is None or df.empty:
+        return {}
+    stt = core.trend_state(df["Close"])
+    if stt:
+        ug = load_snapshot(("UGL",)).get("UGL")
+        stt["ugl"] = float(ug[0]) if ug and pd.notna(ug[0]) else None
+        stt["need"] = stt["need"].replace("반도체 지수가", "금(GLD)이")
+    return stt
+
+
+def render_rotation_results() -> None:
+    sd = load_settings(core.SECOND_KEY, backend()) or {}
+    rot, meta = sd.get("rotation") or {}, sd.get("rotation_meta") or {}
+    if not rot:
+        st.caption("아직 결과가 없어요. GitHub Actions '두 번째 세트 비교'를 돌리면 채워져요.")
+        return
+    won = lambda u: "—" if u is None else f"{u * 1000:,.0f}만"
+    sh = lambda x: "—" if x is None else f"{x * 100:.0f}%"
+    rows = [{"방식": k, "손실로 끝난 비율": sh(x.get("loss_share")), "순이익 중간": won(x.get("median_net")),
+             "순이익 좋은 5%": won(x.get("p95_net")), "보통 최대 손실": won(x.get("median_worst_net")),
+             "나쁜 5% 최대 손실": won(x.get("p5_worst_net")), "최악 손실": won(x.get("worst_net")),
+             "1년 갈아타기": f"{x.get('switches_per_year') or 0:.1f}번",
+             **{f"위기 {c}": won(v.get("net")) for c, v in (x.get("crises") or {}).items()},
+             **{f"실제 {p}": won(v.get("net")) for p, v in (x.get("real") or {}).items()}} for k, x in rot.items()]
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    st.caption(f"한 세트 4,000만(무한매수 1,000 + QQQ 1,000 + 대기금 2,000) · {meta.get('from', '')}부터 2년 롤링 · 대기금은 처음부터 넣은 돈으로 계산. "
+               f"그 기간 금 추세 켜진 날 {sh(meta.get('gold_on_share'))} · 반도체 꺼짐 중 금 켜짐 {sh(meta.get('sox_off_gold_on_share'))} · "
+               f"둘 다 꺼짐 {sh(meta.get('both_off_share'))}. 위기 칸 = 그때 시작해 2년 뒤 순이익. 계산 {sd.get('run_at', '')}.")
+
+
 def h_soxl_account_value(plan: dict, journal: pd.DataFrame, price: float, fx: float) -> float | None:
     """2027 구조가 켜져 있으면 '새 사이클' 계좌의 보유 + 예수금(원)."""
     roles, active = core.account_roles(plan)
@@ -1529,7 +1562,27 @@ def render_h_plan(plan: dict, journal: pd.DataFrame, price: float, fx: float) ->
         m[2].metric("50일선 vs 200일선", f"{(stt['ma50'] / stt['ma200'] - 1) * 100:+.1f}%", f"50일선 {stt['ma50']:,.0f}",
                     delta_color="off", delta_arrow="off", border=True)
         m[3].metric("최근 1년 켜진 날", f"{stt['on_share_1y'] * 100:.0f}%", f"기준일 {stt['date']}", delta_color="off", delta_arrow="off", border=True)
+    gst = load_gold_state()
+    if gst:
+        g = st.columns(4)
+        g[0].metric("금 추세 (GLD)", "🟡 켜짐" if gst["on"] else "⚪ 꺼짐", f"{gst['since']}부터", delta_color="off", delta_arrow="off", border=True)
+        g[1].metric("금 vs 200일선", f"{gst['gap200']:+.1f}%", f"GLD {gst['close']:,.2f} · 200일선 {gst['ma200']:,.2f}",
+                    delta_color="off", delta_arrow="off", border=True)
+        g[2].metric("금 50일선 vs 200일선", f"{(gst['ma50'] / gst['ma200'] - 1) * 100:+.1f}%", f"50일선 {gst['ma50']:,.2f}",
+                    delta_color="off", delta_arrow="off", border=True)
+        g[3].metric("금 2배 UGL", f"${gst['ugl']:.2f}" if gst.get("ugl") else "—", f"최근 1년 켜진 날 {gst['on_share_1y'] * 100:.0f}%",
+                    delta_color="off", delta_arrow="off", border=True)
+        if stt:
+            if stt["on"]:
+                where = "반도체 켜짐 → 대기금은 SOXL 자리"
+            elif gst["on"]:
+                where = "반도체 꺼짐 · 금 켜짐 → 대기금을 금 2배(UGL)에 둘 수 있는 구간 (검증 결과 확인 뒤 규칙에 넣기)"
+            else:
+                where = "반도체·금 둘 다 꺼짐 → 대기금은 현금이 맞아요"
+            st.caption(f"{where}. 금: {gst['need']}")
     (st.warning if act["level"] == "stop" else st.info)(act["text"], icon=":material/trending_up:")
+    with st.expander("대기금 돌리기 검증 · 반도체 꺼지면 현금 vs 금 2배", expanded=False, icon=":material/swap_horiz:"):
+        render_rotation_results()
     auto_soxl = h_soxl_account_value(plan, journal, price, fx)
     hold_df, _ = load_portfolio(backend())
     qqq_auto = None

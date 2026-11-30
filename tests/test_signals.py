@@ -877,3 +877,19 @@ def test_second_set_gap_and_recovery_column():
     assert core.second_set_gap(30_000_000, 40_000_000, 12_000_000)["left"] == 0
     rp = core.recovery_plan(90, 40, 1470, [70, 85, 102], set_krw=40_000_000, saved_krw=0)
     assert "두 번째 세트까지(원)" in rp and rp["두 번째 세트까지(원)"].is_monotonic_decreasing
+
+
+def test_reserve_rotation_to_alt():
+    idx = pd.bdate_range("2001-01-01", periods=800)
+    rng = np.random.default_rng(13)
+    u = pd.Series(np.cumprod(1 + rng.normal(0.0004, 0.02, 800)), idx)
+    g = pd.Series(np.cumprod(1 + rng.normal(0.0004, 0.01, 800)), idx)
+    q = pd.Series(np.cumprod(1 + rng.normal(0.0004, 0.01, 800)), idx)
+    s = core.synth_leveraged(u, 3, 0.0095, 0.02)
+    g2 = core.synth_leveraged(g, 2, 0.0095, 0.02)
+    on, gon = core.trend_signal(u), core.trend_signal(g)
+    base = core.sim_plan(s, q, "H", on, deposit_at_start=True)
+    rot = core.sim_plan(s, q, "H", on, alt=g2, alt_on=gon, deposit_at_start=True)
+    assert base["deposited"] == rot["deposited"] == 4 and rot["net"] != base["net"] and rot["switches"] >= base["switches"]
+    # alt 없으면 예전과 같음
+    assert core.sim_plan(s, q, "H", on)["net"] == core.sim_plan(s, q, "H", on, alt=None)["net"]

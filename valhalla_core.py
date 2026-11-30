@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.30-18"
+CORE_VERSION = "2026.11.30-19"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -5179,7 +5179,8 @@ class _PlanAcct:
 
 def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = None, splits: int = 60,
              target: float = 0.10, fee: float = 0.0025, extra_max: int = 2, months: int = 24, keep: bool = False,
-             reserve_days: int = 1, reserve: pd.Series | None = None) -> dict:
+             reserve_days: int = 1, reserve: pd.Series | None = None, alt: pd.Series | None = None,
+             alt_on: pd.Series | None = None, deposit_at_start: bool = False) -> dict:
     """plan: 'A' = 40분할 1계좌 + 익절 2번마다 새 돈 1로 계좌 추가(최대 8)
              'D' = 60분할 SOXL 1계좌(고정) + QQQ 1 적립
              'G' = D + 추세 켜짐이면 SOXL 계좌를 새로 최대 extra_max개 더(1씩), 꺼지면 그 계좌를 정리해 대기금으로.
@@ -5189,6 +5190,10 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
         return {}
     lp, bp = lev.reindex(idx).values, base.reindex(idx)
     rp = reserve.reindex(idx).ffill().bfill().values if reserve is not None else lp   # 대기금 종목 (기본 = 무한매수와 같은 종목)
+    ap = alt.reindex(idx).ffill().bfill().values if alt is not None else None          # 꺼짐일 때 대기금 피난처 (예: 금 2배)
+    if alt is not None:
+        aon = (alt_on.reindex(idx).fillna(False).values if alt_on is not None else np.ones(len(idx), bool))
+    hold_a, n_sw = 0.0, 0
     onv = on.reindex(idx).fillna(False).values if on is not None else np.zeros(len(idx), bool)
     sp = 40 if plan == "A" else splits
     accts = [_PlanAcct(1.0, sp)]
@@ -5240,20 +5245,31 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
                 acc_q += spend * (1 - fee) / px
                 acc_cash -= spend
         elif plan == "H":                             # 추세 켜지면 대기금(최대 2)을 SOXL에 (한 번에 또는 reserve_days일에 나눠) → 꺼지면 전부 팔기
-            if onv[i]:
-                if pool <= 1e-9 and hold_q == 0 and new_in == 0:
-                    new_in, deposited, pool = extra_max, deposited + extra_max, float(extra_max)
-                if pool > 1e-9:
-                    if tranche <= 0:
-                        tranche = pool / max(1, reserve_days)
-                    spend = min(pool, tranche)
+            # alt가 있으면: 반도체 꺼짐 + alt 켜짐 → 대기금을 alt로, 둘 다 꺼짐 → 현금
+            want = "main" if onv[i] else ("alt" if (ap is not None and aon[i]) else None)
+            if deposit_at_start and new_in == 0:
+                new_in, deposited, pool = extra_max, deposited + extra_max, float(extra_max)
+            if want and pool <= 1e-9 and hold_q == 0 and hold_a == 0 and new_in == 0:
+                new_in, deposited, pool = extra_max, deposited + extra_max, float(extra_max)
+            if hold_q > 0 and want != "main":
+                pool += hold_q * rp[i] * (1 - fee)
+                hold_q, tranche = 0.0, 0.0
+                n_sw += 1
+            if hold_a > 0 and want != "alt":
+                pool += hold_a * ap[i] * (1 - fee)
+                hold_a, tranche = 0.0, 0.0
+                n_sw += 1
+            if want and pool > 1e-9:
+                if tranche <= 0:
+                    tranche = pool / max(1, reserve_days)
+                spend = min(pool, tranche)
+                if want == "main":
                     hold_q += spend * (1 - fee) / rp[i]
-                    pool -= spend
-            else:
+                else:
+                    hold_a += spend * (1 - fee) / ap[i]
+                pool -= spend
+            if not want:
                 tranche = 0.0
-                if hold_q > 0:
-                    pool += hold_q * rp[i] * (1 - fee)
-                    hold_q = 0.0
         elif plan == "G":
             if onv[i] and len(extra) < extra_max:
                 if pool > 1e-9:                       # 정리했던 돈으로 다시 (모자라도 더 넣지 않음)
@@ -5269,13 +5285,14 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
                     pool += a.close(px, fee)
                 extra = []
         peak_n = max(peak_n, 1 + len(extra) + (extra_max if hold_q > 0 else 0))
-        eq[i] = sum(a.value(px) for a in accts + extra) + pool + q_eq[i] + hold_q * (rp[i] if plan == "H" else px) + acc_cash + acc_q * px + h_cash
+        eq[i] = (sum(a.value(px) for a in accts + extra) + pool + q_eq[i] + hold_q * (rp[i] if plan == "H" else px) + acc_cash + acc_q * px
+                 + h_cash + (hold_a * ap[i] if ap is not None else 0.0))
         dep[i] = deposited
     net = eq - dep
     ratio = eq / dep
     out = {"final": float(ratio[-1]), "net": float(net[-1]), "worst_net": float(net.min()), "min": float(ratio.min()),
            "ruin": bool(ratio.min() <= 0.2), "deposited": float(deposited), "max_accounts": int(peak_n),
-           "mdd": float((eq / np.maximum.accumulate(eq) - 1).min())}
+           "mdd": float((eq / np.maximum.accumulate(eq) - 1).min()), "switches": int(n_sw)}
     if keep:
         out["eq"], out["dep"], out["idx"] = eq, dep, idx
     return out

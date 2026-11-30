@@ -219,9 +219,58 @@ def main() -> int:
         print(vname, {k: multi[vname]["full"].get(k) for k in ("from", "loss_share", "median_net", "p95_net", "median_worst_net",
                                                                "p5_worst_net", "worst_net", "worst_ratio_p5")},
               {k: multi[vname]["since2005"].get(k) for k in ("median_net", "p5_worst_net", "worst_net")}, realr)
+    # === 대기금 돌리기: 반도체 꺼지면 현금 vs 금 2배 (한 세트, H안) ===
+    try:
+        ugl_real = close("UGL", True)
+    except Exception:
+        ugl_real = pd.Series(dtype=float)
+    rot_v = {"지금 H안 · 꺼지면 현금": dict(),
+             "꺼지면 금 2배 (금 추세 켜졌을 때만) · 둘 다 꺼지면 현금": dict(alt=g2, alt_on=on_g),
+             "꺼지면 금 2배 (금 추세 상관없이)": dict(alt=g2, alt_on=None),
+             "지금 H안 · 대기금 20일 분할": dict(reserve_days=20),
+             "꺼지면 금 2배 (금 추세) · 20일 분할": dict(alt=g2, alt_on=on_g, reserve_days=20)}
+    rix = s1.index[s1.index >= "2005-10-01"].intersection(qqq.index).intersection(g2.dropna().index)
+    gon_share = float(on_g.reindex(rix).fillna(False).mean())
+    both_off = float((~on1.reindex(rix).fillna(False) & ~on_g.reindex(rix).fillna(False)).mean())
+    sox_off_gold_on = float((~on1.reindex(rix).fillna(False) & on_g.reindex(rix).fillna(False)).mean())
+    rotation = {}
+    for vname, kw in rot_v.items():
+        rows = []
+        for st0 in range(0, len(rix) - 504, 21):
+            seg = rix[st0:st0 + 504]
+            r = core.sim_plan(s1.reindex(seg), qqq.reindex(seg), "H", on1, deposit_at_start=True, **kw)
+            if r:
+                rows.append(r)
+        df = pd.DataFrame(rows)
+        cr = {}
+        for cname in ["리먼 (2008-09)", "코로나 (2020-02)", "2022 반도체 하락 (2021-12)", "2026 6월 고점"]:
+            seg = rix[rix >= CRISES[cname]][:504]
+            if len(seg) < 60:
+                continue
+            r = core.sim_plan(s1.reindex(seg), qqq.reindex(seg), "H", on1, deposit_at_start=True, **kw)
+            cr[cname] = {"net": r.get("net"), "worst_net": r.get("worst_net")}
+        realr = {}
+        if len(ugl_real) > 60:
+            for pname, (p0, p1) in REAL_PERIODS.items():
+                ri = soxl_real.index.intersection(qqq.index).intersection(ugl_real.index)
+                ri = ri[(ri >= p0) & ((ri <= p1) if p1 else True)]
+                kw2 = {**kw, **({"alt": ugl_real.reindex(ri)} if "alt" in kw else {})}
+                r = core.sim_plan(soxl_real.reindex(ri), qqq.reindex(ri), "H", on1, deposit_at_start=True, **kw2)
+                realr[pname] = {"net": r.get("net"), "worst_net": r.get("worst_net")} if r else {}
+        rotation[vname] = {"n": int(len(df)), "loss_share": float((df["final"] < 1).mean()), "median_final": float(df["final"].median()),
+                           "median_net": float(df["net"].median()), "p95_net": float(df["net"].quantile(0.95)),
+                           "median_worst_net": float(df["worst_net"].median()), "p5_worst_net": float(df["worst_net"].quantile(0.05)),
+                           "worst_net": float(df["worst_net"].min()), "switches_per_year": float(df["switches"].median() / 2),
+                           "crises": cr, "real": realr}
+        print(vname, {k: rotation[vname][k] for k in ("loss_share", "median_net", "p95_net", "p5_worst_net", "worst_net",
+                                                     "switches_per_year")}, cr, realr)
+    rotation_meta = {"from": str(rix[0].date()), "gold_on_share": gon_share, "both_off_share": both_off,
+                     "sox_off_gold_on_share": sox_off_gold_on}
+    print("대기금 돌리기", rotation_meta)
     run_at = dt.datetime.utcnow().isoformat(timespec="minutes") + "Z"
     sb.table(core.PORTFOLIO_SETTINGS).upsert({"key": core.SECOND_KEY, "value": r4({"run_at": run_at, "unit_krw": 10_000_000,
-                                                                                  "sets": out, "stagger": stagger, "multi": multi})}, on_conflict="key").execute()
+                                                                                  "sets": out, "stagger": stagger, "multi": multi,
+                                                                                  "rotation": rotation, "rotation_meta": rotation_meta})}, on_conflict="key").execute()
     print("두 번째 세트 비교 저장 완료", run_at)
     return 0
 
