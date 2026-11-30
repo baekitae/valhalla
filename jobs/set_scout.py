@@ -5,6 +5,7 @@
   · 두 번째 세트로 넣었을 때 3가지 구조 (첫 세트 = SOXL H안, 두 번째는 첫 세트 30회차쯤 시작 + 대기금 20일 분할)
       a) 전부 SOXL   b) 무한매수 SOXL + 대기금만 후보   c) 무한매수·대기금 전부 후보
   · SOXL과 상관, 반도체 급락일 상관, 하루 거래대금, 지금 추세
+단일종목 2배(엔비디아·테슬라)는 주식 수정종가로 합성.
 결과 → valhalla_portfolio_settings 'set_scout'."""
 from __future__ import annotations
 
