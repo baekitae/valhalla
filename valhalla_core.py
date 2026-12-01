@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.11.30-24"
+CORE_VERSION = "2026.12.01-1"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -1829,12 +1829,26 @@ REBOUND_PLAYERS = {"rebound_base": "과거 확률 (기준)", "macro_check": "거
 ENSEMBLE_RULES = {"min_weeks": 20, "lookback": 26, "cap": 0.5, "shrink": 0.5}
 
 
+H_PLAYERS = {"h_reserve": "H안 대기금 (한 번에)", "h_reserve20": "H안 대기금 (20일 분할)"}
+
+
+def h_reserve_positions(index: pd.DatetimeIndex, sox_close: pd.Series, days: int = 1, fast: int = 50, slow: int = 200) -> pd.Series:
+    """H안 대기금 비중 (SOXL): 반도체 지수 추세 켜짐 → 한 번에(days=1) 또는 days거래일에 나눠 100%까지, 꺼짐 → 0%.
+    일봉으로 계산해서 금요일 값으로 주별 비중."""
+    on = trend_signal(sox_close.dropna(), fast, slow)
+    w, out = 0.0, []
+    for v in on.values:
+        w = min(1.0, w + 1.0 / max(1, days)) if v else 0.0
+        out.append(w)
+    return pd.Series(out, index=on.index).resample("W-FRI").last().reindex(index)
+
+
 def player_label(pid: str) -> str:
     if pid.startswith("rule_v"):
         return f"규칙 {pid[5:]}"
     if pid.startswith("agent_"):
         return AGENT_PLAYERS.get(pid, {}).get("label") or f"🤖 AI 요원 {pid[6:]}위"
-    return {**BASE_PLAYERS, **TECHNIQUE_PLAYERS, **LIVE_ONLY, **REBOUND_PLAYERS}.get(pid, pid)
+    return {**BASE_PLAYERS, **TECHNIQUE_PLAYERS, **LIVE_ONLY, **REBOUND_PLAYERS, **H_PLAYERS}.get(pid, pid)
 
 
 def rule_positions(sig: pd.DataFrame) -> pd.Series:

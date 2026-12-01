@@ -974,3 +974,15 @@ def test_ruleset_fixed():
     assert core.ruleset_fingerprint() == "f9774274fb5059f3"     # 판정 장부에 고정한 지문 — 규칙을 바꾸면 새 버전으로
     payload = {k: R[k] for k in ("rules", "change_when", "not_reasons", "params")}
     assert core.ruleset_matches(payload) and not core.ruleset_matches({**payload, "rules": R["rules"][:-1]})
+
+
+def test_h_reserve_positions():
+    idx = pd.bdate_range("2020-01-01", periods=700)
+    sox = pd.Series(np.r_[np.linspace(100, 200, 450), np.linspace(200, 120, 250)], idx)
+    wk = pd.date_range("2020-01-03", periods=140, freq="W-FRI")
+    a = core.h_reserve_positions(wk, sox, 1)
+    b = core.h_reserve_positions(wk, sox, 20)
+    assert a.max() == 1.0 and a.dropna().iloc[-1] == 0.0
+    first_on = a[a > 0].index[0]
+    assert b[first_on] < 1.0 and b.max() == 1.0          # 분할은 천천히 채워짐
+    assert core.player_label("h_reserve20") == "H안 대기금 (20일 분할)"

@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.11.30-24"
+REQUIRED_CORE_VERSION = "2026.12.01-1"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -4013,6 +4013,11 @@ def cached_player_positions(ticker: str, partner: str, rules_key: str) -> pd.Dat
     hist = core.complete_weeks(load_signal_history(ticker, partner), us_asof())
     rules = [(int(v), core.normalize_rules(r)) for v, r in json.loads(rules_key)]
     pos = core.player_positions(hist, daily, core.trend_reference(ticker, daily, partner_df), rules, ticker)
+    if ticker == "SOXL":                       # H안 대기금 (v2027.1) — 화면 비교용, 챔피언 경쟁에는 안 들어가요
+        sox = load_long("^SOX", "max", False)
+        if sox is not None and not sox.empty:
+            pos["h_reserve"] = core.h_reserve_positions(pos.index, sox["Close"], 1)
+            pos["h_reserve20"] = core.h_reserve_positions(pos.index, sox["Close"], 20)
     pos["close"] = hist["close"]
     return pos
 
