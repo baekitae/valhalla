@@ -4,6 +4,8 @@ on:
   schedule:
     # 한국 시간 화~토 06:43 (미국 장 마감 43분 뒤, 정각·30분 피해 GitHub 지연 줄이기) = UTC 월~금 21:43
     - cron: "43 21 * * 1-5"
+    # 예비 (GitHub 예약이 밀리거나 빠질 때 · 한국 시간 화~토 10:13)
+    - cron: "13 1 * * 2-6"
   workflow_dispatch: {}
 
 jobs:

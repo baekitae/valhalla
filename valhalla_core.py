@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.12.01-1"
+CORE_VERSION = "2026.12.01-2"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -1829,7 +1829,7 @@ REBOUND_PLAYERS = {"rebound_base": "과거 확률 (기준)", "macro_check": "거
 ENSEMBLE_RULES = {"min_weeks": 20, "lookback": 26, "cap": 0.5, "shrink": 0.5}
 
 
-H_PLAYERS = {"h_reserve": "H안 대기금 (한 번에)", "h_reserve20": "H안 대기금 (20일 분할)"}
+H_PLAYERS = {"h_reserve": "H안 대기금 (한 번에 · 이전 v2027.1)", "h_reserve20": "H안 대기금 (20일 분할 · 지금 규칙)"}
 
 
 def h_reserve_positions(index: pd.DatetimeIndex, sox_close: pd.Series, days: int = 1, fast: int = 50, slow: int = 200) -> pd.Series:
@@ -5545,8 +5545,20 @@ RULESETS = [
                 "splits": 60, "target_krw": 170_000, "max_krw": 200_000, "take": 0.10, "carry_days": 5,
                 "qqq_months": 24, "trend_fast": 50, "trend_slow": 200}},
 ]
+RULESETS.append({
+    "version": "v2027.2", "effective": "2026-12-02",
+    "why": "고정 당시 미결정이던 '1세트 대기금 사는 방법'을 첫 사용 전에 확정 — 추세 기준 6가지 모두에서 20일 분할의 손실이 더 얕았고 수익은 비김. "
+           "대기금은 아직 한 번도 쓰이지 않음(반도체 추세 꺼짐).",
+    "rules": [r if not r.startswith("대기금:") else
+              "대기금: 반도체 지수 종가 > 200일선 그리고 50일선 > 200일선이면 켜짐 → 다음 거래일부터 20거래일에 나눠(하루 1/20) SOXL 매수 · "
+              "종가 < 200일선이면 꺼짐 → 산 것 전부 매도하고 남은 분할 중단 (모든 세트 같음)"
+              for r in RULESETS[0]["rules"]],
+    "change_when": RULESETS[0]["change_when"], "not_reasons": RULESETS[0]["not_reasons"],
+    "params": {**RULESETS[0]["params"], "reserve_days": 20},
+})
 RULESET_CURRENT = RULESETS[-1]
 PAPER_KEY = "paper_set"
+PAPER_START = "2026-12-01"
 
 
 def ruleset_fingerprint(R: dict | None = None) -> str:
@@ -5572,7 +5584,7 @@ def paper_set(soxl: pd.Series, qqq: pd.Series, sox: pd.Series, fx, start: str | 
     4,000만을 시작일에 넣은 것으로 계산(안 쓴 돈은 현금). 행동은 그날 종가에 체결(추세 신호는 전날 종가 기준)."""
     R = (rules or RULESET_CURRENT)
     P = R["params"]
-    start = pd.Timestamp(start or R["effective"])
+    start = pd.Timestamp(start or PAPER_START)
     on_all = trend_signal(sox, P["trend_fast"], P["trend_slow"])
     idx = soxl.dropna().index.intersection(qqq.dropna().index)
     idx = idx[idx >= start]
@@ -5584,6 +5596,7 @@ def paper_set(soxl: pd.Series, qqq: pd.Series, sox: pd.Series, fx, start: str | 
     recent: list = []                                   # 최근 매수 원화 (5거래일)
     qqq_cash, qqq_q, months_done, last_month = float(P["qqq_krw"]), 0.0, 0, None
     res_cash, res_q, res_cost = float(P["reserve_krw"]), 0, 0.0
+    res_tranche, res_carry = 0.0, 0.0
     cycles, profit_to_qqq, realized = 0, 0.0, 0.0
     rows, acts = [], []
     for d in idx:
@@ -5641,17 +5654,28 @@ def paper_set(soxl: pd.Series, qqq: pd.Series, sox: pd.Series, fx, start: str | 
             a["qqq_buy_krw"] = round(spend)
         # 4) 대기금 (추세)
         on = bool(on_all.get(d, False)) if hasattr(on_all, "get") else False
-        if on and res_q == 0 and res_cash > buy_px:
-            q = int(res_cash // (buy_px * (1 + fee)))
-            res_q, res_cost = q, q * buy_px * (1 + fee)
-            res_cash -= res_cost
-            a["res_buy"] = q
-        elif not on and res_q > 0:
-            proceeds = res_q * px * (1 - fee) * f * (1 - fx_cost)
-            realized += proceeds - res_cost
-            res_cash += proceeds
-            a["res_sell"] = res_q
-            res_q, res_cost = 0, 0.0
+        rdays = int(P.get("reserve_days", 1))
+        if on and res_cash > buy_px * (1 + fee) and (res_q == 0 or rdays > 1):
+            if res_tranche <= 0:
+                res_tranche = res_cash / max(1, rdays)
+            q = int(min(res_cash, res_tranche + res_carry) // (buy_px * (1 + fee)))
+            if q > 0:
+                cost = q * buy_px * (1 + fee)
+                res_carry = max(0.0, res_tranche + res_carry - cost)
+                res_q += q
+                res_cost += cost
+                res_cash -= cost
+                a["res_buy"] = q
+            else:
+                res_carry += res_tranche
+        elif not on:
+            res_tranche, res_carry = 0.0, 0.0
+            if res_q > 0:
+                proceeds = res_q * px * (1 - fee) * f * (1 - fx_cost)
+                realized += proceeds - res_cost
+                res_cash += proceeds
+                a["res_sell"] = res_q
+                res_q, res_cost = 0, 0.0
         inf_v = inf_cash + inf_q * px * f
         qqq_v = qqq_cash + qqq_q * qx * f
         res_v = res_cash + res_q * px * f

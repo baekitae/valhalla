@@ -961,17 +961,21 @@ def test_paper_set_rules():
     assert (krw <= 200_000 + px_krw + 1).all()
     # QQQ는 달마다 1번(+이익) · 대기금은 추세 따라
     assert (a["qqq_buy_krw"] > 0).sum() >= 6
-    assert (a["res_buy"] > 0).sum() == (a["res_sell"] > 0).sum() or (a["res_buy"] > 0).sum() == (a["res_sell"] > 0).sum() + 1
+    assert (a["res_sell"] > 0).sum() <= (a["res_buy"] > 0).sum()   # 분할이라 매수 날이 매도 날보다 많음
     j = pd.DataFrame([{"Date": a["day"].iloc[0], "Time": "08:00:00", "Account": "9801", "Ticker": "SOXL", "Action": "Buy",
                        "Qty": int(a["inf_buy"].iloc[0]), "Price": 40, "Format": "3row"}])
     c = core.compare_paper_actual(p, j, ["9801"])
     assert c["rows"]["같음"].iloc[0] and c["days"] == len(a)
 
 
+FP_V2027_2 = "cac45c2ecf31f278"
+
+
 def test_ruleset_fixed():
+    assert core.RULESETS[0]["version"] == "v2027.1" and core.ruleset_fingerprint(core.RULESETS[0]) == "f9774274fb5059f3"
     R = core.RULESET_CURRENT
-    assert R["version"] == "v2027.1" and R["effective"] == "2026-12-01"
-    assert core.ruleset_fingerprint() == "f9774274fb5059f3"     # 판정 장부에 고정한 지문 — 규칙을 바꾸면 새 버전으로
+    assert R["version"] == "v2027.2" and R["params"]["reserve_days"] == 20
+    assert core.ruleset_fingerprint() == FP_V2027_2              # 판정 장부에 고정한 지문 — 규칙을 바꾸면 새 버전으로
     payload = {k: R[k] for k in ("rules", "change_when", "not_reasons", "params")}
     assert core.ruleset_matches(payload) and not core.ruleset_matches({**payload, "rules": R["rules"][:-1]})
 
@@ -985,4 +989,15 @@ def test_h_reserve_positions():
     assert a.max() == 1.0 and a.dropna().iloc[-1] == 0.0
     first_on = a[a > 0].index[0]
     assert b[first_on] < 1.0 and b.max() == 1.0          # 분할은 천천히 채워짐
-    assert core.player_label("h_reserve20") == "H안 대기금 (20일 분할)"
+    assert core.player_label("h_reserve20").startswith("H안 대기금 (20일 분할")
+
+
+def test_paper_reserve_split_20():
+    idx = pd.bdate_range("2026-06-01", "2027-06-30")
+    soxl = pd.Series(np.linspace(40, 80, len(idx)), idx)
+    qqq = pd.Series(np.linspace(500, 560, len(idx)), idx)
+    sox = pd.Series(np.linspace(8000, 12000, len(idx)), idx)       # 계속 오름 → 추세 켜짐
+    p = core.paper_set(soxl, qqq, sox, 1400.0, start="2026-12-01")
+    buys = p["actions"]["res_buy"]
+    assert (buys > 0).sum() >= 15 and buys.max() < 300           # 한 번에가 아니라 여러 날에 나눠
+    assert p["rows"]["대기금 보유(주)"].iloc[80] > p["rows"]["대기금 보유(주)"].iloc[70] > 0

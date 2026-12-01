@@ -72,7 +72,9 @@ def main() -> int:
     except Exception:
         pass
     rb = core.rebuy_method(snap, 0.0, fx)
-    base = {"day": day.strftime("%Y-%m-%d"), "price": round(snap["price"], 4), "intraday": True}
+    # 장 마감(동부 16:00) 전에 돌았으면 장중 기록, GitHub 예약이 늦어 마감 뒤에 돌았으면 intraday=False로 표시
+    in_session = now_et.time() < dt.time(16, 0)
+    base = {"day": day.strftime("%Y-%m-%d"), "price": round(snap["price"], 4), "intraday": bool(in_session)}
     recs = [
         {**base, "kind": "scenario", "verdict": snap["code"], "reason": snap["why"],
          "payload": _js({"low": snap["low"], "res_low": snap["res_low"], "resistance": snap["resistance"],

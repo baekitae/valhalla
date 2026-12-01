@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.12.01-1"
+REQUIRED_CORE_VERSION = "2026.12.01-2"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -1616,11 +1616,11 @@ def render_h_add_set(plan: dict, extra: list) -> None:
 
 def render_h_plan(plan: dict, journal: pd.DataFrame, price: float, fx: float) -> None:
     """H안: 추세 신호 · 오늘 할 일 · 4,000만 목표 진행률."""
-    section("H안 · 추세 신호 · 세트별 관리", "세트마다 무한매수 1,000만 + QQQ 1,000만은 늘 굴리고, 대기금 2,000만은 그 세트 신호(반도체 또는 금)가 켜질 때만 사서 꺼지면 전부 팔아요. "
+    section("H안 · 추세 신호 · 세트별 관리", "세트마다 무한매수 1,000만 + QQQ 1,000만은 늘 굴리고, 대기금 2,000만은 그 세트 신호(반도체 또는 금)가 켜지면 20거래일에 나눠 사고 꺼지면 전부 팔아요. "
             "아래 탭에서 세트별로 따로 관리해요.")
     h = {**core.H_DEFAULT, **(plan.get(core.H_KEY) or {})}
     stt = load_trend_state()
-    act = core.h_action(stt, h, price, fx)
+    act = core.h_action_set(stt, h, price, fx, "SOXL", "sox", int(core.RULESET_CURRENT["params"].get("reserve_days", 1)))
     if stt:
         m = st.columns(4)
         m[0].metric("추세", "🟢 켜짐" if stt["on"] else "⚪ 꺼짐", f"{stt['since']}부터", delta_color="off", delta_arrow="off", border=True)
@@ -1768,7 +1768,8 @@ def page_briefing() -> None:
     # H안: 추세 신호 행동
     try:
         if soxl and pd.notna(soxl[0]):
-            act = core.h_action(load_trend_state(), {**core.H_DEFAULT, **(plan.get(core.H_KEY) or {})}, soxl[0], fx)
+            act = core.h_action_set(load_trend_state(), {**core.H_DEFAULT, **(plan.get(core.H_KEY) or {})}, soxl[0], fx, "SOXL", "sox",
+                                    int(core.RULESET_CURRENT["params"].get("reserve_days", 1)))
             if act["level"] == "stop":
                 tasks.append(("stop", "H안 · " + act["text"].replace("**", "")))
     except Exception as exc:
@@ -1988,10 +1989,16 @@ def render_ruleset() -> None:
             st.markdown(f"- {x}")
         st.markdown("**바꾸면 안 되는 이유**")
         st.markdown(" · ".join(f"~~{x}~~" for x in R["not_reasons"]))
+    if R.get("why"):
+        st.info(f"{R['version']}로 바꾼 이유: {R['why']}", icon=":material/history:")
     if len(core.RULESETS) > 1:
-        with st.expander("이전 버전"):
-            for old in core.RULESETS[:-1]:
-                st.markdown(f"**{old['version']}** ({old['effective']}부터)")
+        with st.expander("이전 버전 · 무엇이 바뀌었나"):
+            for i, old in enumerate(core.RULESETS[:-1]):
+                nxt = core.RULESETS[i + 1]
+                diff = [(a, b) for a, b in zip(old["rules"], nxt["rules"]) if a != b]
+                st.markdown(f"**{old['version']}** ({old['effective']}부터) → **{nxt['version']}** ({nxt['effective']}부터)")
+                for a, b in diff:
+                    st.markdown(f"- 전: {a}\n- 후: {b}")
     st.caption("판정 장부는 지우거나 고칠 수 없어요(DB 트리거). 규칙을 바꾸면 새 버전 줄이 추가되고, 이전 기록은 그대로 남아요.")
 
 
@@ -2003,7 +2010,7 @@ def render_paper_vs_actual(plan: dict, journal: pd.DataFrame, fx: float, actual_
         st.caption("시세를 불러오지 못했어요.")
         return
     std = load_fx_std(backend())
-    start = plan.get("paper_start") or R["effective"]
+    start = plan.get("paper_start") or core.PAPER_START
     p = core.paper_set(soxl_c["Close"], qqq_c["Close"], sox_c["Close"], std if len(std) else fx, start=start)
     if p["rows"].empty:
         st.info(f"모의 세트는 {start} 미국 장 마감 뒤 첫 거래부터 시작해요. 그때부터 규칙({R['version']})대로만 굴린 4,000만이 매일 자동으로 계산돼요.",
