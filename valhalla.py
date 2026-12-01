@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.12.01-2"
+REQUIRED_CORE_VERSION = "2026.12.02-1"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -1748,6 +1748,54 @@ def render_h_plan(plan: dict, journal: pd.DataFrame, price: float, fx: float) ->
     with st.expander("대기금 돌리기 검증 · 반도체 꺼지면 현금 vs 금 2배", expanded=False, icon=":material/swap_horiz:"):
         render_rotation_results()
 
+def render_recovery_goal(plan: dict, journal: pd.DataFrame, now: pd.Timestamp) -> None:
+    """12월 손절로 확정한 손실 = 되찾을 목표. 키움 CSV를 올리면 손절 기간 매도에서 자동으로 잡아 저장해요."""
+    goal = plan.get(core.RECOVERY_GOAL_KEY) or {}
+    tb = tax_basis(journal) if journal is not None and not journal.empty else None
+    sells = tb[0] if tb is not None else pd.DataFrame()
+    w = {**core.HARVEST_WINDOW_DEFAULT, **(plan.get(core.HARVEST_WINDOW_KEY) or {})}
+    y = now.year if now.month == 12 else now.year - 1
+    full = lambda md: str(md) if len(str(md)) > 5 else f"{y}-{md}"
+    hv = core.harvest_realized_loss(sells, full(w["start"]), full(w["deadline"]))
+    # 자동 저장: 손절 기간 매도가 장부에 처음 잡히면 (직접 적은 목표는 덮지 않아요)
+    if hv["loss_krw"] < -1_000_000 and goal.get("source") != "manual" and backend() == "supabase" and \
+            abs(float(goal.get("amount_krw") or 0) - abs(hv["loss_krw"])) > 1:
+        goal = {"amount_krw": round(abs(hv["loss_krw"])), "date": hv["last"], "source": "auto", "accounts": hv["accounts"],
+                "shares": hv["shares"], "saved": now.strftime("%Y-%m-%d %H:%M")}
+        save_settings(core.SETTINGS_KEY_PLAN, {**plan, core.RECOVERY_GOAL_KEY: goal})
+    if not goal.get("amount_krw"):
+        if now.month == 12:
+            st.caption(f"12월 손절({full(w['start'])}~{full(w['deadline'])})을 하고 키움 CSV를 올리면, 확정한 손실이 여기 '되찾을 목표'로 저장돼요.")
+        with st.expander("되찾을 목표 직접 적기", expanded=False, icon=":material/flag:"):
+            _recovery_goal_form(plan, goal, now)
+        return
+    pr = core.recovery_goal_progress(sells, goal)
+    section("되찾을 목표", f"{goal.get('date')} 손절로 확정한 손실이에요. 그 뒤 익절로 실현한 이익(세금 기준)으로 채워 가요.")
+    c = st.columns(4)
+    c[0].metric("되찾을 목표", f"{pr['goal']:,.0f}원", f"{goal.get('date')} 손절 · {'자동' if goal.get('source') == 'auto' else '직접 적음'}",
+                delta_color="off", delta_arrow="off", border=True)
+    c[1].metric("되찾은 금액", f"{pr['got']:,.0f}원", f"{pr['pct'] * 100:.0f}%", border=True)
+    c[2].metric("남은 금액", f"{pr['left']:,.0f}원", "🎉 달성!" if pr["done"] else "익절할 때마다 줄어요", delta_color="off", delta_arrow="off", border=True)
+    c[3].metric("손절 계좌", " · ".join(goal.get("accounts") or []) or "—", f"{goal.get('shares') or 0:,.0f}주", delta_color="off", delta_arrow="off", border=True)
+    st.progress(pr["pct"], text=f"{pr['pct'] * 100:.1f}% 되찾음")
+    with st.expander("목표 고치기", expanded=False, icon=":material/edit:"):
+        _recovery_goal_form(plan, goal, now)
+
+
+def _recovery_goal_form(plan: dict, goal: dict, now: pd.Timestamp) -> None:
+    c = st.columns([2, 2, 1])
+    amt = c[0].number_input("손절로 확정한 손실 (원, 양수로)", min_value=0, step=100_000, value=int(goal.get("amount_krw") or 0), key="rg_amt",
+                            help="키움 양도소득 화면의 12월 매도 손실 합계를 적어도 돼요.")
+    day = c[1].date_input("손절 마친 날", value=pd.Timestamp(goal.get("date") or now).date(), key="rg_day")
+    if c[2].button("저장", key="rg_save") and backend() == "supabase":
+        new = {} if int(amt) == 0 else {**goal, "amount_krw": int(amt), "date": str(day), "source": "manual",
+                                         "saved": now.strftime("%Y-%m-%d %H:%M")}
+        save_settings(core.SETTINGS_KEY_PLAN, {**plan, core.RECOVERY_GOAL_KEY: new})
+        flash("되찾을 목표를 저장했어요.")
+        st.rerun()
+    st.caption("직접 적은 목표는 자동 계산이 덮어쓰지 않아요. 자동으로 되돌리려면 0원으로 저장하세요.")
+
+
 def page_briefing() -> None:
     page_header("BRIEFING", "발할라 브리핑", "오늘 할 일 · 지금 상태 · 이번 주 일정 · 지금까지 데이터가 알려준 것",
                 [("매일 아침 자동 갱신", ACCENT)])
@@ -1901,6 +1949,12 @@ def page_briefing() -> None:
     except Exception as exc:
         LOGGER.exception("시나리오 관제 실패")
         st.warning(f"시나리오 관제를 그리지 못했어요: {exc}")
+
+    try:
+        render_recovery_goal(plan, journal, now)
+    except Exception as exc:
+        LOGGER.exception("되찾을 목표 실패")
+        st.warning(f"되찾을 목표를 그리지 못했어요: {exc}")
 
     section("지금 상태")
     c = st.columns(4)

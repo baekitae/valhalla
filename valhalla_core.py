@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.12.01-2"
+CORE_VERSION = "2026.12.02-1"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -4423,6 +4423,31 @@ def rebuy_method(snap: dict, cash_krw: float, fx: float, unit_krw: float = 250_0
 HARVEST_ORDER_DEFAULT = ["9801", "1682", "3261", "2939"]   # 손실이 같을 때 파는 순서 (앞 3개 통째로 · 2939 일부)
 HARVEST_WINDOW_KEY = "harvest_window"
 HARVEST_WINDOW_DEFAULT = {"start": "12-11", "end": "12-17", "deadline": "12-28"}
+
+
+RECOVERY_GOAL_KEY = "recovery_goal"
+
+
+def harvest_realized_loss(sells: pd.DataFrame, start: str, end: str) -> dict:
+    """세금 장부 매도 중 손절 기간(start~end, 결제일 기준)에 확정된 손익 합계 · 계좌 · 주식 수."""
+    if sells is None or sells.empty:
+        return {"loss_krw": 0.0, "shares": 0.0, "accounts": [], "first": None, "last": None}
+    s = sells[(sells["Date"].astype(str) >= str(start)[:10]) & (sells["Date"].astype(str) <= str(end)[:10])]
+    if s.empty:
+        return {"loss_krw": 0.0, "shares": 0.0, "accounts": [], "first": None, "last": None}
+    return {"loss_krw": float(s["손익"].sum()), "shares": float(s["Qty"].sum()), "accounts": sorted(s["Account"].astype(str).unique().tolist()),
+            "first": str(s["Date"].min())[:10], "last": str(s["Date"].max())[:10]}
+
+
+def recovery_goal_progress(sells: pd.DataFrame, goal: dict) -> dict:
+    """손절로 확정한 손실(목표) 대비, 그 뒤 익절로 실현한 손익(세금 기준, 원) 합계."""
+    amt = abs(float(goal.get("amount_krw") or 0))
+    after = str(goal.get("date") or "")[:10]
+    got = 0.0
+    if sells is not None and not sells.empty and after:
+        got = float(sells[sells["Date"].astype(str) > after]["손익"].sum())
+    left = max(0.0, amt - got)
+    return {"goal": amt, "got": got, "left": left, "pct": (min(1.0, max(0.0, got / amt)) if amt else 0.0), "done": amt > 0 and got >= amt}
 
 
 def harvest_window_task(now: pd.Timestamp, window: dict | None = None, done: bool = False) -> tuple[str, str] | None:

@@ -1001,3 +1001,17 @@ def test_paper_reserve_split_20():
     buys = p["actions"]["res_buy"]
     assert (buys > 0).sum() >= 15 and buys.max() < 300           # 한 번에가 아니라 여러 날에 나눠
     assert p["rows"]["대기금 보유(주)"].iloc[80] > p["rows"]["대기금 보유(주)"].iloc[70] > 0
+
+
+def test_recovery_goal():
+    sells = pd.DataFrame([
+        {"Date": "2026-08-04", "Account": "9801", "Ticker": "SOXL", "Qty": 10, "손익": 500_000},
+        {"Date": "2026-12-14", "Account": "9801", "Ticker": "SOXL", "Qty": 38, "손익": -6_300_000},
+        {"Date": "2026-12-15", "Account": "1682", "Ticker": "SOXL", "Qty": 38, "손익": -6_200_000},
+        {"Date": "2027-02-10", "Account": "9801", "Ticker": "SOXL", "Qty": 20, "손익": 1_000_000},
+        {"Date": "2027-03-10", "Account": "9801", "Ticker": "SOXL", "Qty": 20, "손익": 1_500_000},
+    ])
+    hv = core.harvest_realized_loss(sells, "2026-12-11", "2026-12-28")
+    assert hv["loss_krw"] == -12_500_000 and hv["accounts"] == ["1682", "9801"] and hv["last"] == "2026-12-15"
+    pr = core.recovery_goal_progress(sells, {"amount_krw": 12_500_000, "date": hv["last"]})
+    assert pr["got"] == 2_500_000 and pr["left"] == 10_000_000 and abs(pr["pct"] - 0.2) < 1e-9 and not pr["done"]
