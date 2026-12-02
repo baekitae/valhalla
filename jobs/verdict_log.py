@@ -111,3 +111,5 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+# kick: 2026-12-02 수동 실행 (GitHub 예약 누락)
