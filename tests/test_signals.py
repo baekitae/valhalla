@@ -1030,3 +1030,19 @@ def test_backtest_daily_lag():
     b = core.backtest_daily(P, close, lag=1).set_index("전략")
     assert a.loc["cheat", "연평균(%)"] - b.loc["cheat", "연평균(%)"] > 100
     assert abs(a.loc["slow", "연평균(%)"] - b.loc["slow", "연평균(%)"]) < abs(a.loc["cheat", "연평균(%)"] - b.loc["cheat", "연평균(%)"])
+
+
+def test_daily_league_late_and_candidate():
+    days = [f"2026-12-0{i}" for i in range(1, 5)]
+    rows = []
+    for d, ret in zip(days, [10.0, -5.0, 4.0, 2.0]):
+        rows.append({"player": "hold", "ticker": "SOXL", "day": d, "position": 1.0, "ret_1d": ret})
+        rows.append({"player": "x", "ticker": "SOXL", "day": d, "position": 1.0 if d == "2026-12-01" else 0.0, "ret_1d": ret})
+    t = core.daily_league_table(pd.DataFrame(rows), ["SOXL"]).set_index("id")
+    assert abs(t.loc["x", "누적(%)"] - 10.0) < 1e-9                 # 그날 종가 체결이면 +10% 하루를 먹음
+    assert abs(t.loc["x", "하루 늦게 누적(%)"] - (-5.0)) < 1e-9      # 하루 늦으면 다음 날 −5%를 맞음
+    r = t.reset_index().set_index("id").loc["x"].copy(); r["id"] = "x"
+    assert core.live_candidate_status(r, 1.2, 0.8).startswith("⏳ 실전 기록 4/63일 · 과거 ✅")
+    assert core.live_candidate_status(r, 0.5, 0.8).startswith("❌")
+    r["채점 일수"] = 70; r["하루 늦게 보유 대비(%p)"] = 3.0
+    assert core.live_candidate_status(r, 1.2, 0.8) == "✅ 실전 후보"

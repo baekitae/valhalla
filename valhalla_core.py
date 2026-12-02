@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.12.02-2"
+CORE_VERSION = "2026.12.02-3"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -2328,17 +2328,48 @@ def daily_league_table(rows: pd.DataFrame, tickers: list[str] | None = None) -> 
         d = d[d["ticker"].isin(tickers)]
     if d.empty:
         return pd.DataFrame()
+    d = d.sort_values(["player", "ticker", "day"])
     d["pr"] = d["position"].astype(float) * d["ret_1d"].astype(float) / 100
+    # 하루 늦게: 장 마감 뒤 비중을 보고 다음 거래일 종가에 체결 → 전날 기록된 비중 × 오늘 다음날 수익률 (첫날은 0%)
+    d["prev_pos"] = d.groupby(["player", "ticker"])["position"].shift(1).fillna(0.0).astype(float)
+    d["pr_late"] = d["prev_pos"] * d["ret_1d"].astype(float) / 100
     res = []
     for p, g in d.groupby("player"):
-        per = g.sort_values("day").groupby("ticker")["pr"].apply(lambda x: float((1 + x).prod() - 1))
+        per = g.groupby("ticker")["pr"].apply(lambda x: float((1 + x).prod() - 1))
+        per_l = g.groupby("ticker")["pr_late"].apply(lambda x: float((1 + x).prod() - 1))
+        mdd_l = g.groupby("ticker")["pr_late"].apply(lambda x: float(((1 + x).cumprod() / (1 + x).cumprod().cummax() - 1).min()))
         res.append({"id": p, "선수": player_label(p), "누적(%)": round(float(per.mean() * 100), 2),
+                    "하루 늦게 누적(%)": round(float(per_l.mean() * 100), 2),
+                    "하루 늦게 최대 낙폭(%)": round(float(mdd_l.mean() * 100), 2),
                     "채점 일수": int(g["day"].nunique()), "종목 수": int(g["ticker"].nunique()),
                     "평균 비중(%)": round(float(g["position"].mean() * 100), 0)})
-    t = pd.DataFrame(res).sort_values("누적(%)", ascending=False).reset_index(drop=True)
+    t = pd.DataFrame(res).sort_values("하루 늦게 누적(%)", ascending=False).reset_index(drop=True)
     hold = t.loc[t["id"] == "hold", "누적(%)"]
+    hold_l = t.loc[t["id"] == "hold", "하루 늦게 누적(%)"]
     t["보유 대비(%p)"] = (t["누적(%)"] - (float(hold.iloc[0]) if not hold.empty else np.nan)).round(2)
+    t["하루 늦게 보유 대비(%p)"] = (t["하루 늦게 누적(%)"] - (float(hold_l.iloc[0]) if not hold_l.empty else np.nan)).round(2)
     return t
+
+
+LIVE_CANDIDATE = {"min_days": 63, "budget_krw": (1_000_000, 2_000_000)}
+
+
+def live_candidate_status(live: pd.Series, hist_late_calmar: float | None, hold_hist_late_calmar: float | None,
+                          min_days: int = LIVE_CANDIDATE["min_days"]) -> str:
+    """실전 후보 조건: ① 과거 성적(하루 늦게) 칼마 > 그냥 보유 ② 실전 기록 min_days 거래일 이상 ③ 실전(하루 늦게) 보유보다 나음."""
+    if str(live.get("id")) == "hold":
+        return "기준"
+    hist_ok = None if hist_late_calmar is None or hold_hist_late_calmar is None or pd.isna(hist_late_calmar) \
+        else bool(hist_late_calmar > hold_hist_late_calmar)
+    days = int(live.get("채점 일수") or 0)
+    vs = live.get("하루 늦게 보유 대비(%p)")
+    if hist_ok is False:
+        return "❌ 과거(하루 늦게)부터 보유보다 못함"
+    if days < min_days:
+        return f"⏳ 실전 기록 {days}/{min_days}일" + (" · 과거 ✅" if hist_ok else " · 과거 확인 전")
+    if vs is None or pd.isna(vs) or vs <= 0:
+        return "❌ 실전(하루 늦게) 보유보다 못함"
+    return "✅ 실전 후보" if hist_ok else "△ 실전은 좋음 · 과거 확인 필요"
 
 
 def backtest_daily(positions: pd.DataFrame, close: pd.Series, test_days: int = 504,

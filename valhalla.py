@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.12.02-2"
+REQUIRED_CORE_VERSION = "2026.12.02-3"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -4361,10 +4361,29 @@ def render_arena(ticker: str, partner: str) -> None:
             if tbl.empty:
                 st.caption("채점된 기록이 아직 없습니다 (기록 다음 거래일에 채점).")
             else:
-                st.dataframe(tbl.drop(columns=["id"]), hide_index=True, width="stretch",
-                             column_config={"누적(%)": st.column_config.NumberColumn(format="%+.2f%%"),
-                                            "보유 대비(%p)": st.column_config.NumberColumn(format="%+.2f")})
-                st.caption(f"채점 {int(tbl['채점 일수'].max())}거래일째. 몇 주는 지나야 순위가 의미 있어요.")
+                # 실전 후보 조건 ①: 이 종목 과거 성적(하루 늦게) 칼마 — 일봉 선수 이름으로 맞춤
+                hist = {}
+                if dscope == "이 종목":
+                    try:
+                        dvw_ = cached_daily_vs_weekly(ticker, partner, json.dumps([[v, r] for v, r in rules]),
+                                                      f"{us_asof():%Y-%m-%d}", core.CORE_VERSION)
+                        hist = dict(zip(dvw_["전략"], dvw_["하루 늦게 칼마"])) if not dvw_.empty else {}
+                    except Exception as exc:
+                        LOGGER.warning("과거 성적 불러오기 실패: %s", exc)
+                hold_h = hist.get("그냥 보유")
+                tbl["실전 후보"] = [core.live_candidate_status(r, hist.get(core.player_label(r["id"]) + " · 일봉", hist.get(r["선수"])), hold_h)
+                                  for _, r in tbl.iterrows()]
+                cols = ["선수", "실전 후보", "하루 늦게 누적(%)", "하루 늦게 보유 대비(%p)", "하루 늦게 최대 낙폭(%)", "누적(%)", "보유 대비(%p)",
+                        "채점 일수", "종목 수", "평균 비중(%)"]
+                st.dataframe(tbl[cols], hide_index=True, width="stretch",
+                             column_config={c: st.column_config.NumberColumn(format="%+.2f%%")
+                                            for c in ("누적(%)", "하루 늦게 누적(%)", "하루 늦게 최대 낙폭(%)")} |
+                                           {c: st.column_config.NumberColumn(format="%+.2f") for c in ("보유 대비(%p)", "하루 늦게 보유 대비(%p)")})
+                lo, hi = core.LIVE_CANDIDATE["budget_krw"]
+                st.caption(f"채점 {int(tbl['채점 일수'].max())}거래일째. '하루 늦게' = 장 마감 뒤 비중을 보고 다음 날 종가(LOC)에 체결한 현실 기준, "
+                           "'누적' = 그날 종가에 체결했다고 친 이상적 기준. 순서는 하루 늦게 기준이에요. "
+                           f"실전 후보 조건: ① 이 종목 과거 성적(하루 늦게) 칼마가 그냥 보유보다 높음 ② 실전 기록 {core.LIVE_CANDIDATE['min_days']}거래일(약 3개월) 이상 "
+                           f"③ 실전(하루 늦게)도 보유보다 나음. 통과하면 세트와 다른 계좌에서 {lo / 1e4:,.0f}만~{hi / 1e4:,.0f}만 원으로 시작해요.")
     with t4:
         render_rebound_league(rules, pos)
     with t1:
