@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.12.02-1"
+CORE_VERSION = "2026.12.02-2"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -2342,8 +2342,12 @@ def daily_league_table(rows: pd.DataFrame, tickers: list[str] | None = None) -> 
 
 
 def backtest_daily(positions: pd.DataFrame, close: pd.Series, test_days: int = 504,
-                   fee_bps: float = 10) -> pd.DataFrame:
-    """일 단위 과거 성적: 오늘 종가 비중 × 내일 수익률 (거래 비용 반영). 주봉 전략은 금요일 비중을 다음 주 내내 유지."""
+                   fee_bps: float = 10, lag: int = 0) -> pd.DataFrame:
+    """일 단위 과거 성적: 오늘 종가 비중 × 내일 수익률 (거래 비용 반영). 주봉 전략은 금요일 비중을 다음 주 내내 유지.
+    lag=0: 신호 나온 그날 종가에 체결(장중 신호를 받아 마감 직전에 주문하는 것과 거의 같음).
+    lag=1: 장 마감 뒤 신호를 보고 다음 거래일 종가에 체결(한국에서 아침에 보고 LOC 주문하는 현실)."""
+    if lag:
+        positions = positions.shift(lag)
     ret = close.pct_change().shift(-1)
     cut = close.index[-1] - pd.Timedelta(days=int(test_days * 365 / 252))
     rows = []

@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.12.02-1"
+REQUIRED_CORE_VERSION = "2026.12.02-2"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -3747,7 +3747,13 @@ def cached_daily_vs_weekly(ticker: str, partner: str, rules_key: str, asof: str,
         players[f"w{v}"] = core.weekly_to_daily_positions(core.rule_positions(core.action_signals(wk, rule)), close.index)
         names[f"w{v}"] = f"규칙 v{v} · 주봉"
     start = max(players[c].first_valid_index() for c in [f"rule_v{rules[0][0]}", f"w{rules[0][0]}"])
-    bt = core.backtest_daily(players[players.index >= start], close[close.index >= start])
+    P, C = players[players.index >= start], close[close.index >= start]
+    bt = core.backtest_daily(P, C)
+    late = core.backtest_daily(P, C, lag=1)[["전략", "연평균(%)", "최대 낙폭(%)", "칼마", "최근 2년 누적(%)"]].rename(columns={
+        "연평균(%)": "하루 늦게 연평균(%)", "최대 낙폭(%)": "하루 늦게 최대 낙폭(%)", "칼마": "하루 늦게 칼마",
+        "최근 2년 누적(%)": "하루 늦게 최근 2년(%)"})
+    bt = bt.merge(late, on="전략", how="left")
+    bt["늦을 때 연평균 차이(%p)"] = (bt["하루 늦게 연평균(%)"] - bt["연평균(%)"]).round(1)
     bt["전략"] = bt["전략"].map(names)
     return bt
 
@@ -4476,9 +4482,11 @@ def render_arena(ticker: str, partner: str) -> None:
         else:
             st.dataframe(dvw, hide_index=True, width="stretch",
                          column_config={c: st.column_config.NumberColumn(format="%+.1f%%")
-                                        for c in ("연평균(%)", "최대 낙폭(%)", "최근 2년 누적(%)", "최근 2년 MDD(%)")})
-            st.caption("일 단위로 채점했어요(오늘 종가 비중 × 내일 수익률, 거래 비용 0.1%). 주봉 규칙은 금요일에 정한 비중을 "
-                       "다음 주 내내 유지해요. 일봉 선수가 칼마·최근 2년 성적에서 확실히 낫지 않다면, 빠른 반응이 잦은 매매로 상쇄된 거예요.")
+                                        for c in ("연평균(%)", "최대 낙폭(%)", "최근 2년 누적(%)", "최근 2년 MDD(%)", "하루 늦게 연평균(%)",
+                                                  "하루 늦게 최대 낙폭(%)", "하루 늦게 최근 2년(%)")})
+            st.caption("일 단위로 채점했어요(거래 비용 0.1%). 앞쪽 칸 = 신호 나온 그날 종가에 체결(장중 신호를 받아 마감 직전에 주문한 것과 거의 같음). "
+                       "'하루 늦게' 칸 = 장 마감 뒤 신호를 보고 다음 날 종가에 체결(아침에 보고 LOC 주문하는 현실). "
+                       "차이가 크게 마이너스인 선수는 장중에 대응할 수 없으면 따라 하기 어려운 선수예요. 주봉 규칙은 금요일에 정한 비중을 다음 주 내내 유지해요.")
     with t3:
         if mins.empty:
             st.caption("아직 회의록이 없습니다. AI 위원회(Claude)가 매주 토요일 아침 10개 종목을 회의하고 여기에 기록합니다.")

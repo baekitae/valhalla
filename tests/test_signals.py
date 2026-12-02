@@ -1015,3 +1015,18 @@ def test_recovery_goal():
     assert hv["loss_krw"] == -12_500_000 and hv["accounts"] == ["1682", "9801"] and hv["last"] == "2026-12-15"
     pr = core.recovery_goal_progress(sells, {"amount_krw": 12_500_000, "date": hv["last"]})
     assert pr["got"] == 2_500_000 and pr["left"] == 10_000_000 and abs(pr["pct"] - 0.2) < 1e-9 and not pr["done"]
+
+
+def test_backtest_daily_lag():
+    idx = pd.bdate_range("2022-01-03", periods=400)
+    rng = np.random.default_rng(31)
+    r = rng.normal(0, 0.03, 400)
+    close = pd.Series(100 * np.cumprod(1 + r), idx)
+    # 미래를 아는 선수: 내일 오르면 오늘 100% → 하루 늦으면 성적이 크게 나빠짐
+    cheat = pd.Series((np.r_[r[1:], 0] > 0).astype(float), idx)
+    slow = (close > close.rolling(50).mean()).astype(float).where(close.rolling(50).mean().notna())
+    P = pd.DataFrame({"cheat": cheat, "slow": slow})
+    a = core.backtest_daily(P, close).set_index("전략")
+    b = core.backtest_daily(P, close, lag=1).set_index("전략")
+    assert a.loc["cheat", "연평균(%)"] - b.loc["cheat", "연평균(%)"] > 100
+    assert abs(a.loc["slow", "연평균(%)"] - b.loc["slow", "연평균(%)"]) < abs(a.loc["cheat", "연평균(%)"] - b.loc["cheat", "연평균(%)"])
