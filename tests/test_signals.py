@@ -1046,3 +1046,16 @@ def test_daily_league_late_and_candidate():
     assert core.live_candidate_status(r, 0.5, 0.8).startswith("❌")
     r["채점 일수"] = 70; r["하루 늦게 보유 대비(%p)"] = 3.0
     assert core.live_candidate_status(r, 1.2, 0.8) == "✅ 실전 후보"
+
+
+def test_recovery_split_and_band():
+    rp = core.recovery_plan(175, 40, 1330, [70, 85, 98, 110], weights=[1 / 3, 1 / 3, 1 / 6, 1 / 6])
+    assert rp["팔 주식"].sum() == 175 and rp["단계"].iloc[3] == "3단계 (벽 위)" and rp["팔 주식"].iloc[2] in (29, 30)
+    assert core.recovery_plan(175, 40, 1330)["팔 주식"].tolist() == [59, 58, 58]
+    idx = pd.bdate_range("2026-06-01", periods=126)
+    close = pd.Series(np.r_[np.full(60, 104.0), np.linspace(104, 40, 66)], idx)
+    vol = pd.Series(np.r_[np.full(60, 5e6), np.full(66, 1e6)], idx)
+    b = core.supply_band(close, vol, 42.0)
+    assert b["low"] <= 104 <= b["high"]
+    t, w = core.recovery_tranches_of({"recovery_tranches": [70, 85, 98, 110], "recovery_weights": [1 / 3, 1 / 3, 1 / 6, 1 / 6]})
+    assert len(t) == 4 and len(w) == 4

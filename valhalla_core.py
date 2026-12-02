@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.12.02-3"
+CORE_VERSION = "2026.12.03-1"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -4846,24 +4846,46 @@ def second_set_gap(cum_krw: float, set_krw: float = 40_000_000, saved_krw: float
 
 
 def recovery_plan(recovery_qty: float, price: float, fx: float, tranches=None, unit_krw: float = ACCOUNT_UNIT_KRW,
-                  done: list | None = None, set_krw: float | None = None, saved_krw: float = 0.0) -> pd.DataFrame:
-    """회복 계좌 주식을 단계 가격에서 1/3씩 정리할 때: 팔 주식 · 들어오는 돈 · 누적 · 새 계좌 여력 · 두 번째 세트까지."""
+                  done: list | None = None, set_krw: float | None = None, saved_krw: float = 0.0,
+                  weights: list | None = None, labels: list | None = None) -> pd.DataFrame:
+    """회복 계좌 주식을 단계 가격에서 (기본 1/3씩, weights로 바꿀 수 있음) 정리할 때: 팔 주식 · 들어오는 돈 · 누적 · 새 계좌 여력 · 두 번째 세트까지."""
     tranches = list(tranches or RECOVERY_TRANCHES)
     n = len(tranches)
     q = int(np.floor(recovery_qty + 1e-9))
-    base, rest = divmod(q, n)
+    w = list(weights) if weights and len(weights) == n else [1.0 / n] * n
+    shares = [int(np.floor(q * x)) for x in w]
+    for k in range(q - sum(shares)):            # 남는 주식은 앞 단계부터 1주씩
+        shares[k % n] += 1
+    labels = labels or ([f"{i + 1}단계" for i in range(n)] if n != 4 else ["1단계", "2단계", "3단계 (벽 아래)", "3단계 (벽 위)"])
     rows, cum = [], 0.0
     for i, t in enumerate(tranches):
-        sh = base + (1 if i < rest else 0)
+        sh = shares[i]
         cash = sh * t * fx
         cum += cash
         status = "✅ 정리함" if done and i in done else ("🟢 도달" if price >= t else f"{(t / price - 1) * 100:+.0f}% 남음")
-        row = {"단계": f"{i + 1}단계", "가격": t, "팔 주식": sh, "들어오는 돈(원)": round(cash),
+        row = {"단계": labels[i], "가격": t, "팔 주식": sh, "들어오는 돈(원)": round(cash),
                "누적(원)": round(cum), "새 계좌 여력": int(cum // unit_krw), "상태": status}
         if set_krw:
             row["두 번째 세트까지(원)"] = round(second_set_gap(cum, set_krw, saved_krw)["left"])
         rows.append(row)
     return pd.DataFrame(rows)
+
+
+def supply_band(close: pd.Series, volume: pd.Series, current: float, bins: int = 24) -> dict:
+    """현재가 위에서 거래량이 가장 많았던 가격 칸(가장 두꺼운 매물대 벽): low · high · mid."""
+    prof = volume_profile(close, volume, bins)
+    above = prof[prof["low"] > current] if not prof.empty else prof
+    if above.empty:
+        return {}
+    r = above.loc[above["volume"].idxmax()]
+    return {"low": float(r["low"]), "high": float(r["high"]), "mid": float(r["mid"]), "share": float(r["share"])}
+
+
+def recovery_tranches_of(plan: dict) -> tuple[list, list | None]:
+    """회복 정리 가격 · 비중 (3단계를 나눴으면 4칸: 1/3 · 1/3 · 1/6 · 1/6)."""
+    t = list(plan.get("recovery_tranches", RECOVERY_TRANCHES))
+    w = plan.get("recovery_weights")
+    return t, (list(w) if w and len(w) == len(t) else None)
 
 
 def recovery_price_for_value(recovery_qty: float, value_krw: float, fx: float) -> float:

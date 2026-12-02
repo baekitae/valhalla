@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.12.02-3"
+REQUIRED_CORE_VERSION = "2026.12.03-1"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -1169,7 +1169,8 @@ def render_roles(plan: dict, journal: pd.DataFrame, price: float, fx: float) -> 
     if rec_q > 0 and pd.notna(price):
         done = (plan.get(core.ROLE_KEY) or {}).get("recovery_done") or []
         saved = float(plan.get(core.SET2_SAVED_KEY) or 0)
-        rp = core.recovery_plan(rec_q, price, fx, plan.get("recovery_tranches", core.RECOVERY_TRANCHES), done=done,
+        tr_all, w_all = core.recovery_tranches_of(plan)
+        rp = core.recovery_plan(rec_q, price, fx, tr_all, weights=w_all, done=done,
                                 set_krw=set_size(plan), saved_krw=saved)
         st.markdown(f"**회복 계좌 {rec_q:.0f}주 · 단계 정리 (1/3씩)** — 지금 가치 ≈{rec_q * price * fx:,.0f}원")
         st.dataframe(rp, hide_index=True, width="stretch",
@@ -1189,13 +1190,46 @@ def render_roles(plan: dict, journal: pd.DataFrame, price: float, fx: float) -> 
         st.caption(f"새 사이클 계좌 1개(1,000만)로 시작. 회복 계좌 전체 가치가 1,000만이 되는 가격 ≈ \\${p1:.0f}, 2,000만 ≈ \\${p2:.0f}. "
                    "정리한 돈이 1,000만 원 모일 때마다 빈 계좌를 새 사이클로 바꿔요. $56(매물대 띠 위) 아래에서는 팔지 않아요. "
                    "들어오는 돈은 지금 환율 기준이에요.")
+        render_tranche3_review(plan, price)
         if active:
-            for i, t in enumerate(plan.get("recovery_tranches", core.RECOVERY_TRANCHES)):
+            for i, t in enumerate(tr_all):
                 if i not in done and price >= t and st.button(f"{i + 1}단계 정리했어요", key=f"rec_done_{i}") and backend() == "supabase":
                     cur = plan.get(core.ROLE_KEY) or {}
                     save_settings(core.SETTINGS_KEY_PLAN, {**plan, core.ROLE_KEY: {**cur, "recovery_done": sorted(set(done) | {i})}})
                     st.rerun()
     st.divider()
+
+
+def render_tranche3_review(plan: dict, price: float) -> None:
+    """회복 3단계 가격 다시 정하기 (2단계 정리 뒤 · 그때 매물대 기준)."""
+    roles = plan.get(core.ROLE_KEY) or {}
+    done = roles.get("recovery_done") or []
+    tr, w = core.recovery_tranches_of(plan)
+    open_ = 1 in done and 2 not in done and not roles.get("tranche3_reviewed")
+    with st.expander("🔔 3단계 가격 다시 정하기" + (" · 지금 정할 때예요" if open_ else " · 2단계 정리 뒤에 알림이 떠요"), expanded=open_):
+        hb = load_long("SOXL", "1y", False)
+        band = core.supply_band(hb["Close"].tail(126), hb["Volume"].tail(126), price) if hb is not None and not hb.empty and pd.notna(price) else {}
+        if band:
+            st.caption(f"최근 6개월 위쪽에서 가장 두꺼운 매물대: ${band['low']:.2f}~${band['high']:.2f} (가운데 ${band['mid']:.2f}, 거래의 {band['share']:.0f}%). "
+                       "가격이 올라오면 띠 아래쪽부터 매도 물량을 만나요.")
+        lo = round(band.get("low", tr[2] * 0.96), 2)
+        hi = round(band.get("high", tr[2] * 1.05), 2)
+        cur3 = f"${tr[2]:.0f}" + (f" + ${tr[3]:.0f} (나눠 팔기)" if len(tr) == 4 else "")
+        pick = st.radio("3단계 방법", ["A. 그대로", "B. 벽 아래로", "C. 나눠 팔기"], horizontal=True, key="t3_pick", index=2,
+                        captions=[f"${core.RECOVERY_TRANCHES[2]:.0f}에 1/3", f"${lo:.0f}에 1/3", f"${lo:.0f}에 1/6 · ${hi:.0f}에 1/6"])
+        st.caption(f"지금 설정: {cur3}")
+        if st.button("이렇게 정하기", key="t3_save") and backend() == "supabase":
+            base = tr[:2]
+            if pick.startswith("A"):
+                new_t, new_w = base + [core.RECOVERY_TRANCHES[2]], None
+            elif pick.startswith("B"):
+                new_t, new_w = base + [lo], None
+            else:
+                new_t, new_w = base + [lo, hi], [1 / 3, 1 / 3, 1 / 6, 1 / 6]
+            save_settings(core.SETTINGS_KEY_PLAN, {**plan, "recovery_tranches": new_t, "recovery_weights": new_w,
+                                                   core.ROLE_KEY: {**roles, "tranche3_reviewed": f"{now_kst():%Y-%m-%d}"}})
+            flash("3단계 정리 가격을 정했어요.")
+            st.rerun()
 
 
 def render_checklist(plan: dict, journal: pd.DataFrame, year: int) -> None:
@@ -1853,9 +1887,17 @@ def page_briefing() -> None:
             jr_, _ = load_table("trade_journal")
             rq_ = recovery_shares(plan, jr_, soxl[0], fx)
             done_ = (plan.get(core.ROLE_KEY) or {}).get("recovery_done") or []
-            tr_ = plan.get("recovery_tranches", core.RECOVERY_TRANCHES)
+            tr_, w_ = core.recovery_tranches_of(plan)
+            if 1 in done_ and 2 not in done_ and not (plan.get(core.ROLE_KEY) or {}).get("tranche3_reviewed"):
+                hb_ = load_long("SOXL", "1y", False)
+                band_ = core.supply_band(hb_["Close"].tail(126), hb_["Volume"].tail(126), soxl[0]) if hb_ is not None and not hb_.empty else {}
+                tasks.append(("stop", "회복 2단계 정리 완료 → 🔔 3단계 가격 다시 정하기. "
+                              + (f"지금 위쪽에서 가장 두꺼운 매물대는 ${band_['low']:.0f}~${band_['high']:.0f}(가운데 ${band_['mid']:.0f})예요. "
+                                 f"그대로 ${tr_[2]:.0f} · 벽 아래 ${band_['low']:.0f} · 나눠 팔기(${band_['low']:.0f}에 반, ${band_['high']:.0f}에 반) 중 고르세요. "
+                                 if band_ else "")
+                              + "세금·사이클 → 2027 계좌 구조에서 정해요."))
             if rq_ > 0:
-                rp_ = core.recovery_plan(rq_, soxl[0], fx, tr_, done=done_, set_krw=set_size(plan),
+                rp_ = core.recovery_plan(rq_, soxl[0], fx, tr_, weights=w_, done=done_, set_krw=set_size(plan),
                                          saved_krw=float(plan.get(core.SET2_SAVED_KEY) or 0))
                 saved_ = float(plan.get(core.SET2_SAVED_KEY) or 0)
                 for i, t in enumerate(tr_):
