@@ -92,7 +92,7 @@ def main() -> int:
     sb.table(core.PORTFOLIO_SETTINGS).upsert({"key": KEY, "value": r4({
         "ran": dt.datetime.utcnow().isoformat(timespec="seconds"), "goal": GOAL,
         "labels": {"A": "SOXL 그대로", "B": "1배로 바꿈", "C": "1배로 기다리다 추세 켜지면 SOXL", "D": "반반"},
-        "episodes": episodes})}).execute()
+        "episodes": episodes})}, on_conflict="key").execute()
     return 0
 
 
