@@ -1,0 +1,24 @@
+name: 회복 계좌 SOXL vs 1배 (과거 하락장)
+
+on:
+  push:
+    branches: [main]
+    paths: ["jobs/recovery_1x.py"]
+  workflow_dispatch: {}
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install pandas numpy yfinance supabase
+      - env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        working-directory: jobs
+        run: python recovery_1x.py
