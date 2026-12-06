@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.12.03-1"
+REQUIRED_CORE_VERSION = "2026.12.06-1"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -1702,6 +1702,19 @@ def render_h_plan(plan: dict, journal: pd.DataFrame, price: float, fx: float) ->
         with st.expander(f"모의 세트 vs 내 1세트 · 규칙 {core.RULESET_CURRENT['version']}대로만 굴린 4,000만", expanded=False,
                          icon=":material/compare_arrows:"):
             render_paper_vs_actual(plan, journal, fx, float(prog["지금(원)"].iloc[-1]))
+        with st.expander(f"들어온 돈 나누기 · 자금 규칙 {core.FUNDING_RULES['version']}", expanded=False, icon=":material/call_split:"):
+            q_now, r_now = float(prog["지금(원)"].iloc[1]), float(prog["지금(원)"].iloc[2])
+            c = st.columns([2, 3])
+            kind = c[0].radio("어떤 돈?", ["무한매수 이익금", "바깥 돈 (강사비 등)", "대기금으로 번 이익"], key="fund_kind")
+            amt = c[1].number_input("금액(원)", 0, 1_000_000_000, 0, 10_000, key="fund_amt")
+            if amt:
+                k = {"무한매수 이익금": "infinite", "바깥 돈 (강사비 등)": "outside", "대기금으로 번 이익": "reserve_gain"}[kind]
+                sp = core.funding_split(amt, q_now, r_now, h, k)
+                m = st.columns(3)
+                for i_, (n_, v_) in enumerate(sp.items()):
+                    m[i_].metric(n_, f"{v_:,.0f}원", border=True)
+                st.caption(f"지금 QQQ {q_now:,.0f}원 / 1,000만 · 대기금 {r_now:,.0f}원 / 2,000만 기준. 한쪽이 차면 넘친 만큼 다른 쪽, "
+                           "둘 다 차면 2세트 모으는 돈이에요. 넣은 뒤에는 아래 'H안 금액 고치기'에서 숫자를 바꿔 주세요.")
         with st.expander("H안 금액 고치기 (대기금 · 추세 보유 주식 · QQQ)", expanded=False):
             c = st.columns(4)
             res = c[0].number_input("대기금 현금(원)", 0, 1_000_000_000, int(h["reserve_cash_krw"] or 0), 100_000, key="h_res")
@@ -1993,6 +2006,20 @@ def page_briefing() -> None:
         st.warning(f"시나리오 관제를 그리지 못했어요: {exc}")
 
     try:
+        if now.year >= 2027:            # 자금 v1 안전장치는 2027년 이익부터 (2026년 세금은 12월 손실 확정으로 정리)
+            tb = tax_basis(journal, "fifo")
+            if tb is not None:
+                g_ = core.tax_year_summary(tb[0], now.year)["gain"] + float(plan.get("realized_toss_krw", 0) or 0)
+                est = max(0.0, g_ - core.TAX["deduction_krw"]) * core.TAX["rate"]
+                hh = {**core.H_DEFAULT, **(plan.get(core.H_KEY) or {})}
+                al = core.tax_cover_alert(est, hh["reserve_cash_krw"])
+                if al:
+                    st.warning(f"올해 예상 세금 {al['tax']:,.0f}원이 대기금 현금 {al['cash']:,.0f}원보다 많아요. "
+                               f"차이 {al['gap']:,.0f}원을 미리 떼어 원화 파킹에 두세요 (자금 규칙 9번).", icon=":material/savings:")
+    except Exception as exc:
+        LOGGER.warning("세금 안전장치 계산 실패: %s", exc)
+
+    try:
         render_recovery_goal(plan, journal, now)
     except Exception as exc:
         LOGGER.exception("되찾을 목표 실패")
@@ -2052,6 +2079,15 @@ def page_briefing() -> None:
 # ==========================================================================
 # 페이지: 원칙 · 위험 관리
 # ==========================================================================
+def render_funding_rules() -> None:
+    """자금 규칙 v1: 돈을 어디에 둘지 (매매 규칙과 따로)."""
+    F = core.FUNDING_RULES
+    section(f"자금 규칙 {F['version']} · {F['effective']}부터", "언제 사고팔지가 아니라, 들어온 돈을 어디에 둘지 정한 규칙이에요.")
+    for i, x in enumerate(F["rules"], 1):
+        st.markdown(f"{i}. {x}")
+    st.caption(F["note"])
+
+
 def render_ruleset() -> None:
     """고정 규칙(v2027.1) · 바꿔도 되는 조건 · 장부 기록과 지문 대조."""
     R = core.RULESET_CURRENT
@@ -2153,6 +2189,7 @@ def page_principles() -> None:
     plan = {**core.DEFAULT_PRINCIPLES, **load_settings(core.SETTINGS_KEY_PLAN, backend())}
     fx = fetch_usdkrw() or 1350.0
     render_ruleset()
+    render_funding_rules()
     section("나의 투자 원칙")
     c = st.columns([1, 1, 2])
     tgt = c[0].number_input("무한매수 하루 매수 목표 (원)", 50_000, 2_000_000, int(plan["buy_target_krw"]), 10_000, key="pp_t")

@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.12.03-1"
+CORE_VERSION = "2026.12.06-1"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -5651,6 +5651,50 @@ def ruleset_fingerprint(R: dict | None = None) -> str:
     s = _json.dumps({"rules": R["rules"], "change_when": R["change_when"], "not_reasons": R["not_reasons"], "params": R["params"]},
                     ensure_ascii=False)
     return hashlib.sha256((s + "\n").encode()).hexdigest()[:16]     # 장부 기록 때와 같은 방식(끝 줄바꿈 포함)
+
+
+FUNDING_RULES = {
+    "version": "자금 v1", "effective": "2026-12-06",
+    "note": "매매 규칙(언제 사고팔지)과 따로 · 돈을 어디에 둘지만 정해요. v2027.2의 '이익은 QQQ로'·'QQQ 1,000만 24개월 분할'은 이 규칙으로 대신해요 "
+            "(지금 굴릴 원금 1,000만이 없어서 QQQ는 이익금으로 채움).",
+    "rules": [
+        "무한매수 이익금 → QQQ 50% : 대기금 50%",
+        "강사비 등 바깥 돈 → 전부 대기금",
+        "대기금으로 번 이익(추세 꺼져 팔았을 때) → QQQ · 원금은 대기금에 남김",
+        "대기금 손실 → 줄어든 채로 감 · QQQ를 팔아 메우지 않음",
+        "대기금은 추세 꺼진 동안 달러 RP 수시형에 둠 · 켜지면 매일 1/20씩 꺼내 SOXL",
+        "QQQ: 지금 토스 QQQ + 토스 달러 $957로 한 번 사고, 그다음은 1번·3번으로 채워 1,000만까지 · 사기만 하고 팔지 않음",
+        "세금: 12월 손실 확정 때 그해 세금을 정확히 계산 → 원화로 바꿔 원화 파킹(CMA·파킹통장 등) → 5월 납부",
+        "5월 납부 뒤 남은 세금 준비금 → 대기금",
+        "안전장치: 올해 예상 세금이 대기금 현금보다 커지면 알림 → 그 차이만큼 미리 떼어 원화 파킹",
+        "한쪽이 차면 다른 쪽으로(QQQ 1,000만 차면 그 몫도 대기금) · 둘 다 차면 '2세트 모으는 돈' → 2세트 무한매수 1,000만부터. "
+        "모으는 돈도 대기금과 같은 신호로 굴림(켜지면 20분할 SOXL, 꺼지면 팔고 달러 RP) · 1,000만 차고 현금 상태이고 1세트 30회차쯤이면 2세트 시작",
+    ],
+}
+
+
+def funding_split(amount_krw: float, qqq_krw: float, reserve_krw: float, h: dict | None = None,
+                  kind: str = "infinite") -> dict:
+    """자금 v1로 들어온 돈 나누기. kind: infinite(무한매수 이익 50:50) · outside(바깥 돈 → 대기금) · reserve_gain(대기금 이익 → QQQ).
+    한쪽이 목표를 넘으면 넘친 만큼 다른 쪽 → 둘 다 차면 2세트 모으는 돈."""
+    w = {**H_DEFAULT, **(h or {})}
+    room_q = max(0.0, float(w["qqq_target_krw"]) - float(qqq_krw or 0))
+    room_r = max(0.0, float(w["reserve_target_krw"]) - float(reserve_krw or 0))
+    a = max(0.0, float(amount_krw or 0))
+    want_q = {"infinite": a / 2, "outside": 0.0, "reserve_gain": a}.get(kind, a / 2)
+    q = min(want_q, room_q)
+    r = min(a - q, room_r)
+    left = a - q - r
+    q2 = min(left, room_q - q)          # 대기금이 차서 넘친 몫은 QQQ로
+    q += q2
+    left -= q2
+    return {"QQQ": round(q), "대기금": round(r), "2세트 모으는 돈": round(left)}
+
+
+def tax_cover_alert(est_tax_krw: float, reserve_cash_krw: float) -> dict | None:
+    """안전장치: 올해 예상 세금 > 대기금 현금이면 알림 (미리 떼어 둘 금액 = 차이)."""
+    t, c = float(est_tax_krw or 0), float(reserve_cash_krw or 0)
+    return {"tax": round(t), "cash": round(c), "gap": round(t - c)} if t > 0 and t > c else None
 
 
 def ruleset_matches(payload: dict, R: dict | None = None) -> bool:

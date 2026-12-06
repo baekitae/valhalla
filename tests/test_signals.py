@@ -1059,3 +1059,22 @@ def test_recovery_split_and_band():
     assert b["low"] <= 104 <= b["high"]
     t, w = core.recovery_tranches_of({"recovery_tranches": [70, 85, 98, 110], "recovery_weights": [1 / 3, 1 / 3, 1 / 6, 1 / 6]})
     assert len(t) == 4 and len(w) == 4
+
+
+def test_funding_split_rules():
+    h = core.H_DEFAULT
+    assert core.funding_split(1_000_000, 0, 0, h, "infinite") == {"QQQ": 500_000, "대기금": 500_000, "2세트 모으는 돈": 0}
+    assert core.funding_split(1_000_000, 0, 0, h, "outside") == {"QQQ": 0, "대기금": 1_000_000, "2세트 모으는 돈": 0}
+    assert core.funding_split(1_000_000, 0, 0, h, "reserve_gain") == {"QQQ": 1_000_000, "대기금": 0, "2세트 모으는 돈": 0}
+    # QQQ 거의 참 → 넘친 몫은 대기금
+    assert core.funding_split(1_000_000, 9_800_000, 0, h, "infinite") == {"QQQ": 200_000, "대기금": 800_000, "2세트 모으는 돈": 0}
+    # 대기금 거의 참 → 넘친 몫은 QQQ
+    assert core.funding_split(1_000_000, 0, 19_900_000, h, "outside") == {"QQQ": 900_000, "대기금": 100_000, "2세트 모으는 돈": 0}
+    # 둘 다 참 → 2세트
+    assert core.funding_split(1_000_000, 10_000_000, 20_000_000, h, "infinite") == {"QQQ": 0, "대기금": 0, "2세트 모으는 돈": 1_000_000}
+
+
+def test_tax_cover_alert():
+    assert core.tax_cover_alert(3_000_000, 5_000_000) is None
+    assert core.tax_cover_alert(0, 0) is None
+    assert core.tax_cover_alert(6_000_000, 4_504_000) == {"tax": 6_000_000, "cash": 4_504_000, "gap": 1_496_000}
