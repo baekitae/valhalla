@@ -1078,3 +1078,14 @@ def test_tax_cover_alert():
     assert core.tax_cover_alert(3_000_000, 5_000_000) is None
     assert core.tax_cover_alert(0, 0) is None
     assert core.tax_cover_alert(6_000_000, 4_504_000) == {"tax": 6_000_000, "cash": 4_504_000, "gap": 1_496_000}
+
+
+def test_long_slot_recommend():
+    chk = {"corr": {"1y": 0.37, "hist_p95_1y": 0.30}, "warn": ["주의: ..."]}
+    r = core.long_slot_recommend(chk, {"QQQ": 0, "QLD": 0, "UGL": 0})
+    assert r["regime"] == "기본" and r["new_slot"] == {"QQQ": 0.5, "QLD": 0.25, "UGL": 0.25}
+    # 이미 QQQ가 1,000만 있으면 새 칸은 QLD·금 쪽으로
+    r2 = core.long_slot_recommend(chk, {"QQQ": 10_000_000, "QLD": 0, "UGL": 0})
+    assert r2["new_slot"] == {"QLD": 0.5, "UGL": 0.5} and r2["after"] == {"QQQ": 0.5, "QLD": 0.25, "UGL": 0.25}
+    assert core.long_slot_recommend({"corr": {"1y": 0.6}, "warn": ["나스닥·금 상관 0.6"]})["regime"] == "방어"
+    assert core.long_slot_recommend({"corr": {"1y": 0.05, "hist_p95_1y": 0.3}, "warn": []})["regime"] == "공격"

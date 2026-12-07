@@ -1595,6 +1595,10 @@ def render_h_extra_set(plan: dict, extra: list, j: int, sox_state: dict, gold_st
     state = gold_state if sig == "gold" else sox_state
     px = (load_snapshot((tk,)).get(tk) or (np.nan,))[0]
     inf_px = (load_snapshot((inf,)).get(inf) or (np.nan,))[0]
+    if x.get("long_mix"):
+        nm_ = {"QQQ": "QQQ", "QLD": "QLD", "UGL": "금2배"}
+        st.caption(f"장기 칸: " + " · ".join(f"{nm_.get(k, k)} {v * 100:.0f}%" for k, v in x["long_mix"].items())
+                   + f" — {x.get('long_at', '')} 추천({x.get('long_regime', '')}): {x.get('long_why', '')}")
     act = core.h_action_set(state, x, px, fx, tk, sig, int(x.get("reserve_days") or 1))
     (st.warning if act["level"] == "stop" else st.info)(act["text"], icon=":material/trending_up:")
     prog = core.h_progress(x, inf_px, fx, inf_name=inf, res_name=tk, res_price=px)
@@ -1626,6 +1630,38 @@ def render_h_extra_set(plan: dict, extra: list, j: int, sox_state: dict, gold_st
         c2[2].caption("금액은 직접 적어 주세요. 대기금으로 사거나 팔면 현금 ↔ 보유 주식을 바꿔 주세요.")
 
 
+def long_held_krw(fx: float) -> dict:
+    """지금 들고 있는 장기 칸 종목(QQQ·QLD·UGL) 원화 평가 — 포트폴리오(토스 등) 기준."""
+    out = {"QQQ": 0.0, "QLD": 0.0, "UGL": 0.0}
+    try:
+        hold_df, _ = load_portfolio(backend())
+        if hold_df is None or hold_df.empty:
+            return out
+        snap = load_snapshot(tuple(out))
+        for t in out:
+            sh = float(hold_df.loc[hold_df["ticker"] == t, "shares"].astype(float).sum()) if (hold_df["ticker"] == t).any() else 0.0
+            px_ = (snap.get(t) or (np.nan,))[0]
+            if sh and pd.notna(px_):
+                out[t] = sh * float(px_) * fx
+    except Exception as exc:
+        LOGGER.warning("장기 칸 보유 계산 실패: %s", exc)
+    return out
+
+
+def render_long_recommend(fx: float, slot_krw: float, key: str) -> dict:
+    """장기 칸 추천 카드: 지금 목표 조합 · 이유 · 새 칸 나누기 · 넣은 뒤 전체 비율."""
+    chk = load_settings("long_slot_check", backend()) or {}
+    held = long_held_krw(fx)
+    rec = core.long_slot_recommend(chk, held, slot_krw)
+    nm = {"QQQ": "QQQ", "QLD": "QLD", "UGL": "금2배(UGL)"}
+    st.markdown(f"**추천: {rec['regime']} · {rec['label']}** — {rec['why']}")
+    st.markdown("이번 칸 나누기: " + " · ".join(f"{nm[k]} {v * 100:.0f}% ({v * slot_krw:,.0f}원)" for k, v in rec["new_slot"].items())
+                + "  \n넣은 뒤 전체 장기 칸: " + " · ".join(f"{nm[k]} {v * 100:.0f}%" for k, v in rec["after"].items() if v > 0))
+    st.caption("이미 들고 있는 장기 칸(지금 " + " · ".join(f"{nm[k]} {v:,.0f}원" for k, v in held.items()) + ")까지 합쳐서, "
+               "전체가 목표 비율에 가까워지도록 모자란 쪽부터 채우게 나눴어요(팔지 않음). 추천은 매주 장기 칸 검증 결과로 바뀌어요.")
+    return rec
+
+
 def render_h_add_set(plan: dict, extra: list) -> None:
     n = len(extra) + 2
     st.markdown(f"**{n}세트 만들기** · 무한매수 1,000만 + QQQ 1,000만 + 대기금 2,000만")
@@ -1641,8 +1677,11 @@ def render_h_add_set(plan: dict, extra: list) -> None:
     nm = c[2].text_input("이름", f"{n}세트", key="hs_new_nm")
     st.caption("무한매수는 SOXL로 시작해요. 대기금 신호는 종목에 맞춰 자동(SOXL → 반도체 지수, UGL → 금). "
                "다른 후보는 발굴에서 계속 1위를 지키면 추가할게요.")
+    st.markdown("**장기 칸 (1,000만) 추천**")
+    rec = render_long_recommend(fetch_usdkrw() or 1350.0, 10_000_000, "new")
     if st.button(f"{nm} 추가", key="hs_new_add", type="primary") and backend() == "supabase":
-        new = {**core.h_set_default(n, res), "name": nm, "reserve_days": int(rd)}
+        new = {**core.h_set_default(n, res), "name": nm, "reserve_days": int(rd),
+               "long_mix": rec["new_slot"], "long_regime": rec["regime"], "long_why": rec["why"], "long_at": f"{now_kst():%Y-%m-%d}"}
         save_settings(core.SETTINGS_KEY_PLAN, {**plan, core.H_SETS_KEY: extra + [new]})
         flash(f"{nm}을 만들었어요.")
         st.rerun()
@@ -1731,7 +1770,10 @@ def render_h_plan(plan: dict, journal: pd.DataFrame, price: float, fx: float) ->
         with st.expander(f"모의 세트 vs 내 1세트 · 규칙 {core.RULESET_CURRENT['version']}대로만 굴린 4,000만", expanded=False,
                          icon=":material/compare_arrows:"):
             render_paper_vs_actual(plan, journal, fx, float(prog["지금(원)"].iloc[-1]))
-        with st.expander("장기 칸 앞으로 검증 · QQQ 100 vs QLD 50 : 금2배 50", expanded=False, icon=":material/monitoring:"):
+        with st.expander("장기 칸 추천 · 앞으로 검증 (QQQ · QLD · 금2배)", expanded=False, icon=":material/monitoring:"):
+            held_ = long_held_krw(fx)
+            render_long_recommend(fx, max(0.0, 10_000_000 - sum(held_.values())), "s1")
+            st.divider()
             render_long_slot_check()
         with st.expander(f"들어온 돈 나누기 · 자금 규칙 {core.FUNDING_RULES['version']}", expanded=False, icon=":material/call_split:"):
             q_now, r_now = float(prog["지금(원)"].iloc[1]), float(prog["지금(원)"].iloc[2])
@@ -2037,7 +2079,12 @@ def page_briefing() -> None:
         st.warning(f"시나리오 관제를 그리지 못했어요: {exc}")
 
     try:
-        for w_ in (load_settings("long_slot_check", backend()) or {}).get("warn") or []:
+        chk_ = load_settings("long_slot_check", backend()) or {}
+        if chk_:
+            rg_, why_ = core.long_slot_regime(chk_)
+            st.info(f"장기 칸 추천: 지금은 **{core.LONG_MIX_LABEL[rg_]}** ({rg_}) — {why_} 새 세트를 만들 때 이 추천으로 나눠요.",
+                    icon=":material/pie_chart:")
+        for w_ in [x for x in chk_.get("warn") or [] if not str(x).startswith("주의")]:
             st.warning(f"장기 칸 검증: {w_}", icon=":material/monitoring:")
     except Exception as exc:
         LOGGER.warning("장기 칸 검증 읽기 실패: %s", exc)

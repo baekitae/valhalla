@@ -5697,6 +5697,48 @@ def tax_cover_alert(est_tax_krw: float, reserve_cash_krw: float) -> dict | None:
     return {"tax": round(t), "cash": round(c), "gap": round(t - c)} if t > 0 and t > c else None
 
 
+LONG_MIXES = {
+    "방어": {"QQQ": 1.0},
+    "기본": {"QQQ": 0.5, "QLD": 0.25, "UGL": 0.25},
+    "공격": {"QQQ": 0.0, "QLD": 0.5, "UGL": 0.5},
+}
+LONG_MIX_LABEL = {"방어": "QQQ 100", "기본": "QQQ 50 · QLD 25 · 금2배 25", "공격": "QLD 50 · 금2배 50"}
+
+
+def long_slot_regime(check: dict) -> tuple[str, str]:
+    """장기 칸 검증 결과로 지금 목표 조합 고르기.
+    경고(1년 상관 > 0.5 · 6달 중 4달 이상 둘 다 하락 · 모의가 과거 나쁜 5% 아래) → 방어
+    1년 상관이 과거 평균 근처(0.15 이하)이고 경고 없음 → 공격 · 그 밖(주의 포함) → 기본"""
+    c = (check or {}).get("corr") or {}
+    c1 = c.get("1y")
+    warns = [w for w in (check or {}).get("warn") or [] if not str(w).startswith("주의")]
+    if c1 is None:
+        return "기본", "검증 결과가 아직 없어서 기본 조합이에요."
+    if warns:
+        return "방어", "경고가 떠 있어요: " + warns[0]
+    if c1 <= 0.15:
+        return "공격", f"나스닥·금 1년 상관 {c1:.2f} — 둘이 따로 움직이고 있어 금 조합의 효과가 커요."
+    p95 = c.get("hist_p95_1y", 0.3)
+    tail = f" (과거 95% 선 {p95:.2f}보다 높아 주의)" if c1 > p95 else ""
+    return "기본", f"나스닥·금 1년 상관 {c1:.2f}{tail} — 금이 받쳐 주는 효과가 평소만큼 확실하지 않아 반만 섞어요."
+
+
+def long_slot_recommend(check: dict, held_krw: dict | None = None, slot_krw: float = 10_000_000) -> dict:
+    """새 세트 장기 칸 추천: 지금 목표 조합 + 이때까지 쌓인 장기 칸(held_krw: QQQ·QLD·UGL 원) 보정.
+    전체가 목표 비율에 가까워지도록 새 칸을 나눔(팔지 않으니 모자란 쪽부터)."""
+    regime, why = long_slot_regime(check)
+    tgt = LONG_MIXES[regime]
+    held = {k: float((held_krw or {}).get(k) or 0) for k in ("QQQ", "QLD", "UGL")}
+    total = sum(held.values()) + slot_krw
+    need = {k: max(0.0, tgt.get(k, 0.0) * total - held[k]) for k in held}
+    sn = sum(need.values())
+    w = {k: (need[k] / sn if sn > 0 else tgt.get(k, 0.0)) for k in held}
+    w = {k: round(v, 2) for k, v in w.items() if v >= 0.005}
+    after = {k: (held[k] + w.get(k, 0) * slot_krw) / total for k in held}
+    return {"regime": regime, "label": LONG_MIX_LABEL[regime], "why": why, "target": tgt, "new_slot": w,
+            "after": {k: round(v, 3) for k, v in after.items()}, "held": held}
+
+
 def ruleset_matches(payload: dict, R: dict | None = None) -> bool:
     """장부에 고정한 규칙 내용과 코드 규칙이 글자까지 같은지."""
     R = R or RULESET_CURRENT
