@@ -1,0 +1,27 @@
+name: 장기 칸 앞으로 검증 (QQQ vs QLD·금2배)
+
+on:
+  schedule:
+    - cron: "23 23 * * 5"
+    - cron: "23 3 * * 6"
+  push:
+    branches: [main]
+    paths: ["jobs/long_slot_check.py"]
+  workflow_dispatch: {}
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install pandas numpy yfinance supabase
+      - env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        working-directory: jobs
+        run: python long_slot_check.py

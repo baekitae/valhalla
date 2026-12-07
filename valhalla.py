@@ -1648,6 +1648,35 @@ def render_h_add_set(plan: dict, extra: list) -> None:
         st.rerun()
 
 
+def render_long_slot_check() -> None:
+    """장기 칸 후보(QLD 50 : 금2배 50)를 실제 ETF로 모의 · 전제(나스닥·금 상관) 점검."""
+    d = load_settings("long_slot_check", backend()) or {}
+    if not d:
+        st.caption("첫 점검 결과가 아직 없어요. 매주 토요일 아침 자동으로 돌아요.")
+        return
+    p, c, hist = d.get("paper") or {}, d.get("corr") or {}, d.get("hist") or {}
+    m = st.columns(4)
+    if p:
+        m[0].metric("모의 QQQ 100", f"{p['QQQ']:.3f}배", f"{p['from']}부터 {p['days']}거래일", delta_color="off", delta_arrow="off", border=True)
+        m[1].metric("모의 QLD·금2배", f"{p['MIX']:.3f}배", f"{(p['MIX'] - p['QQQ']) * 100:+.1f}%p vs QQQ", delta_color="off", delta_arrow="off", border=True)
+    m[2].metric("나스닥·금 상관 (1년)", f"{c.get('1y', float('nan')):.2f}", f"3개월 {c.get('3m', float('nan')):.2f} · 과거 평균 {c.get('all', float('nan')):.2f}",
+                delta_color="off", delta_arrow="off", border=True)
+    m[3].metric("최근 6달 중 둘 다 내린 달", f"{d.get('both_down_6m', 0)}번", "4번 이상이면 경고", delta_color="off", delta_arrow="off", border=True)
+    if p.get("series"):
+        st.line_chart(pd.DataFrame(p["series"]).set_index("d").rename(columns={"MIX": "QLD·금2배"}), height=200)
+    if hist:
+        st.dataframe(pd.DataFrame([{"기간": k, "QLD·금2배 중앙": v["MIX_med"], "QLD·금2배 나쁜 5%": v["MIX_p5"],
+                                    "QQQ 중앙": v["QQQ_med"], "QQQ 나쁜 5%": v["QQQ_p5"]} for k, v in hist.items()]),
+                     hide_index=True, width="stretch")
+    for w in d.get("warn") or []:
+        st.warning(w, icon=":material/warning:")
+    if not d.get("warn"):
+        st.success("전제(나스닥과 금이 따로 움직임)가 아직 유지되고 있어요.", icon=":material/check_circle:")
+    st.caption("1,000만을 24개월 나눠 사서 보유한 모의 결과예요(실제 QQQ·QLD·UGL 가격). 경고: 1년 상관 0.5 초과 · 6달 중 4달 이상 둘 다 하락 · "
+               "1년 이상 지났는데 과거 나쁜 5%보다 나쁨. 장기 칸 종목 결정·재검토는 12월 정기 점검에서만 해요. "
+               f"마지막 점검 {str(d.get('ran', ''))[:16]}")
+
+
 def render_h_plan(plan: dict, journal: pd.DataFrame, price: float, fx: float) -> None:
     """H안: 추세 신호 · 오늘 할 일 · 4,000만 목표 진행률."""
     section("H안 · 추세 신호 · 세트별 관리", "세트마다 무한매수 1,000만 + QQQ 1,000만은 늘 굴리고, 대기금 2,000만은 그 세트 신호(반도체 또는 금)가 켜지면 20거래일에 나눠 사고 꺼지면 전부 팔아요. "
@@ -1702,6 +1731,8 @@ def render_h_plan(plan: dict, journal: pd.DataFrame, price: float, fx: float) ->
         with st.expander(f"모의 세트 vs 내 1세트 · 규칙 {core.RULESET_CURRENT['version']}대로만 굴린 4,000만", expanded=False,
                          icon=":material/compare_arrows:"):
             render_paper_vs_actual(plan, journal, fx, float(prog["지금(원)"].iloc[-1]))
+        with st.expander("장기 칸 앞으로 검증 · QQQ 100 vs QLD 50 : 금2배 50", expanded=False, icon=":material/monitoring:"):
+            render_long_slot_check()
         with st.expander(f"들어온 돈 나누기 · 자금 규칙 {core.FUNDING_RULES['version']}", expanded=False, icon=":material/call_split:"):
             q_now, r_now = float(prog["지금(원)"].iloc[1]), float(prog["지금(원)"].iloc[2])
             c = st.columns([2, 3])
@@ -2004,6 +2035,12 @@ def page_briefing() -> None:
     except Exception as exc:
         LOGGER.exception("시나리오 관제 실패")
         st.warning(f"시나리오 관제를 그리지 못했어요: {exc}")
+
+    try:
+        for w_ in (load_settings("long_slot_check", backend()) or {}).get("warn") or []:
+            st.warning(f"장기 칸 검증: {w_}", icon=":material/monitoring:")
+    except Exception as exc:
+        LOGGER.warning("장기 칸 검증 읽기 실패: %s", exc)
 
     try:
         if now.year >= 2027:            # 자금 v1 안전장치는 2027년 이익부터 (2026년 세금은 12월 손실 확정으로 정리)
