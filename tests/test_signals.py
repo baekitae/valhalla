@@ -1089,3 +1089,14 @@ def test_long_slot_recommend():
     assert r2["new_slot"] == {"QLD": 0.5, "UGL": 0.5} and r2["after"] == {"QQQ": 0.5, "QLD": 0.25, "UGL": 0.25}
     assert core.long_slot_recommend({"corr": {"1y": 0.6}, "warn": ["나스닥·금 상관 0.6"]})["regime"] == "방어"
     assert core.long_slot_recommend({"corr": {"1y": 0.05, "hist_p95_1y": 0.3}, "warn": []})["regime"] == "공격"
+
+
+def test_two_year_peak_states():
+    idx = pd.bdate_range("2026-01-01", periods=200)
+    up = pd.Series(np.linspace(3.5, 4.8, 200), idx)
+    assert core.two_year_peak(up)["state"].startswith("고점 근처")
+    v = np.r_[np.linspace(3.5, 4.8, 140), np.linspace(4.8, 4.4, 60)]
+    t = core.two_year_peak(pd.Series(v, idx))
+    assert t["state"] == "고점 꺾임 확인" and t["days_since_peak"] == 60
+    v2 = np.r_[np.linspace(3.5, 4.8, 185), np.linspace(4.78, 4.66, 15)]
+    assert core.two_year_peak(pd.Series(v2, idx))["state"].startswith("꺾이는 중")

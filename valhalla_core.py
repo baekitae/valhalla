@@ -2755,7 +2755,7 @@ def rebound_scoreboard(labeled: pd.DataFrame, calls: pd.DataFrame) -> pd.DataFra
 #   하이일드 스프레드(4% 기준)와 근원 PCE는 화면 표시용 (FRED의 하이일드 시계열은 최근 3년만 제공)
 # ==========================================================================
 FRED_CSV = "https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}"
-FRED_SERIES = {"hy": "BAMLH0A0HYM2", "baa": "BAA10Y", "core_pce": "PCEPILFE"}
+FRED_SERIES = {"hy": "BAMLH0A0HYM2", "baa": "BAA10Y", "core_pce": "PCEPILFE", "us2y": "DGS2"}
 MACRO_CHECK_PLAYER = "macro_check"
 CHECK_RULES = {"tnx_max": 4.5, "vix_max": 30.0, "hy_max": 4.0, "tnx_days": 21, "credit_days": 63}
 
@@ -2771,6 +2771,36 @@ EVENT_CALENDAR = [
     ("2026-12-18 06:00", "마이크론 실적 (12/17 장 마감 뒤)", "2027년 AI 메모리 가격 반영 첫 전망", True),
     ("2026-12-23 22:30", "미국 11월 PCE 물가", "연말 마지막 물가 지표", True),
 ]
+
+
+TWO_YEAR_RULES = {"lookback": 126, "min_days": 20, "drop_confirm": 0.25, "drop_turn": 0.10, "ma": 20, "ma_lag": 10}
+
+
+def two_year_peak(us2y: pd.Series, rules: dict | None = None) -> dict | None:
+    """미국 2년물 금리 '고점 꺾임' 판단 (참고 지표 · 점수에는 안 넣음).
+    1995년처럼 2년물은 연준의 마지막 인상보다 먼저 꺾이는 경향 → 금리 고점 신호.
+    꺾임 확인: 6개월 고점이 20거래일 이상 지났고 · 고점보다 0.25%p 이상 낮고 · 20일 평균이 10일 전보다 낮음
+    꺾이는 중: 고점이 10거래일 이상 지났고 0.10%p 이상 낮음 · 그 밖: 고점 근처/상승"""
+    th = {**TWO_YEAR_RULES, **(rules or {})}
+    s = us2y.dropna()
+    if len(s) < th["lookback"] // 2:
+        return None
+    w = s.iloc[-th["lookback"]:]
+    cur, hi = float(w.iloc[-1]), float(w.max())
+    hi_d = w.idxmax()
+    days = int(len(w.loc[hi_d:]) - 1)
+    ma = s.rolling(th["ma"]).mean()
+    ma_down = bool(ma.iloc[-1] < ma.iloc[-1 - th["ma_lag"]]) if len(ma.dropna()) > th["ma_lag"] else False
+    drop = hi - cur
+    if days >= th["min_days"] and drop >= th["drop_confirm"] and ma_down:
+        state, kind = "고점 꺾임 확인", "ok"
+    elif days >= th["ma_lag"] and drop >= th["drop_turn"]:
+        state, kind = "꺾이는 중 · 확인 필요", "warn"
+    else:
+        state, kind = "고점 근처 · 아직 안 꺾임", "stop"
+    ch20 = float(cur - s.iloc[-21]) if len(s) > 21 else float("nan")
+    return {"current": cur, "peak": hi, "peak_date": hi_d, "days_since_peak": days, "drop": drop,
+            "ch20": ch20, "ma_down": ma_down, "state": state, "kind": kind, "series": w}
 
 
 def upcoming_events(now: pd.Timestamp, days: int = 45) -> pd.DataFrame:

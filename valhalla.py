@@ -443,7 +443,32 @@ def load_check_inputs() -> dict:
         return d["Close"].dropna() if d is not None and not d.empty else pd.Series(dtype=float)
     return {"tnx": close("^TNX"), "vix": close("^VIX"),
             "credit": load_fred(core.FRED_SERIES["baa"]), "hy": load_fred(core.FRED_SERIES["hy"]),
-            "core_pce": load_fred(core.FRED_SERIES["core_pce"])}
+            "core_pce": load_fred(core.FRED_SERIES["core_pce"]), "us2y": load_fred(core.FRED_SERIES["us2y"])}
+
+
+def render_two_year() -> None:
+    """미국 2년물 금리 고점 꺾임 (참고 지표)."""
+    section("미국 2년물 국채 금리 · 고점 꺾임", "연준 정책을 가장 먼저 반영하는 금리예요. 1995년에는 마지막 금리 인상보다 40일 먼저 꺾였어요.")
+    s = load_check_inputs().get("us2y")
+    t = core.two_year_peak(s) if s is not None else None
+    if t is None:
+        st.caption("2년물 금리(FRED DGS2)를 불러오지 못했어요.")
+        return
+    m = st.columns([1, 1, 1, 1.4])
+    m[0].metric("현재", f"{t['current']:.2f}%", f"{t['ch20']:+.2f}%p (20거래일)", delta_color=kr_delta(-t["ch20"]), border=True)
+    m[1].metric("6개월 고점", f"{t['peak']:.2f}%", f"{t['peak_date']:%Y-%m-%d} · {t['days_since_peak']}거래일 전",
+                delta_color="off", delta_arrow="off", border=True)
+    m[2].metric("고점보다", f"-{t['drop']:.2f}%p", "20일 평균 내려가는 중" if t["ma_down"] else "20일 평균 아직 안 내려감",
+                delta_color="off", delta_arrow="off", border=True)
+    with m[3].container(border=True):
+        st.markdown(f"**2년물 고점 판단**<br>{pill(t['state'], t['kind'])}", unsafe_allow_html=True)
+        st.caption("꺾임 확인: 고점이 20거래일 넘게 지났고, 0.25%p 이상 내려왔고, 20일 평균이 내려가는 중")
+    fig = go.Figure(go.Scatter(x=t["series"].index, y=t["series"], line=dict(color=ACCENT, width=2), name="2Y"))
+    fig.add_hline(y=t["peak"], line=dict(color=GOLD, dash="dot", width=1), annotation_text="6개월 고점", annotation_font_color=GOLD)
+    base_layout(fig, 200, legend=False)
+    fig.update_yaxes(ticksuffix="%")
+    show_chart(fig, key="us2y")
+    st.caption("참고 지표예요. H안 신호나 반등 점수에는 넣지 않았어요. 함께 볼 것: 기업 이익 전망이 꺾이지 않는지(꺾이면서 금리가 내리면 침체 신호). 자료: FRED DGS2(하루 늦게 갱신).")
 
 
 def render_rebound_checklist() -> None:
@@ -2079,6 +2104,14 @@ def page_briefing() -> None:
         st.warning(f"시나리오 관제를 그리지 못했어요: {exc}")
 
     try:
+        s2_ = load_check_inputs().get("us2y")
+        t2_ = core.two_year_peak(s2_) if s2_ is not None else None
+        if t2_:
+            st.caption(f"미국 2년물 금리 {t2_['current']:.2f}% · 6개월 고점 {t2_['peak']:.2f}%({t2_['peak_date']:%m/%d})보다 "
+                       f"{t2_['drop']:.2f}%p 아래 → **{t2_['state']}** (참고 지표 · 시장 레이더에 자세히)")
+    except Exception as exc:
+        LOGGER.warning("2년물 금리 표시 실패: %s", exc)
+    try:
         chk_ = load_settings("long_slot_check", backend()) or {}
         if chk_:
             rg_, why_ = core.long_slot_regime(chk_)
@@ -3231,6 +3264,8 @@ def page_radar() -> None:
 
 과거에 금리 고점 이후 반도체 레버리지 ETF가 크게 반등한 사례가 있었지만, 상관관계는 시기마다 달라지며 인과를 보장하지 않습니다.
 """)
+
+    render_two_year()
 
     section("반도체 생태계 & 매크로 레이더", "Yahoo Finance 최신 헤드라인을 키워드로 분류합니다 (참고용 단순 규칙).")
     c1, c2, _ = st.columns([1, 1.4, 3], vertical_alignment="center")
