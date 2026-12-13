@@ -2844,6 +2844,11 @@ def check_calls_at(checks: pd.DataFrame, weeks: pd.Series) -> pd.Series:
 def checklist_snapshot(tnx: pd.Series, vix: pd.Series, credit: pd.Series, hy: pd.Series | None,
                        core_pce: pd.Series | None) -> list[dict]:
     """화면용 현재 상태. status: ok / warn / stop."""
+    def _ser(x):
+        if isinstance(x, pd.DataFrame):
+            x = x["Close"] if "Close" in x else x.iloc[:, 0]
+        return pd.to_numeric(x, errors="coerce") if x is not None else x
+    tnx, vix, credit, hy, core_pce = (_ser(x) for x in (tnx, vix, credit, hy, core_pce))
     th = CHECK_RULES
     rows = []
     t = tnx.dropna()

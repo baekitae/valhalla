@@ -436,7 +436,7 @@ def load_fred(series_id: str) -> pd.Series | None:
 
 
 @st.cache_data(ttl=3 * 3600, show_spinner=False)
-def load_check_inputs() -> dict:
+def load_check_inputs(v: str = "2") -> dict:
     """반등 체크리스트 입력: 10년물·VIX(야후), 신용 스프레드·하이일드·근원 PCE(FRED)."""
     def close(t):
         d = load_long(t, "max", False)
@@ -479,6 +479,8 @@ def render_rebound_checklist() -> None:
         st.caption("지표 데이터를 불러오지 못했습니다.")
         return
     credit = data["credit"] if data["credit"] is not None else pd.Series(dtype=float)
+    if isinstance(credit, pd.DataFrame):
+        credit = credit.iloc[:, 0]
     rows = core.checklist_snapshot(data["tnx"], data["vix"], credit, data["hy"], data["core_pce"])
     label = {"ok": "🟢 좋음", "warn": "🟡 주의", "stop": "🔴 부담"}
     st.dataframe(pd.DataFrame([{**r, "상태": label[r["상태"]]} for r in rows])[["지표", "상태", "현재", "기준", "변화", "설명"]],
