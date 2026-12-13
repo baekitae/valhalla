@@ -1638,7 +1638,7 @@ def render_h_extra_set(plan: dict, extra: list, j: int, sox_state: dict, gold_st
     px = (load_snapshot((tk,)).get(tk) or (np.nan,))[0]
     inf_px = (load_snapshot((inf,)).get(inf) or (np.nan,))[0]
     if x.get("long_mix"):
-        nm_ = {"QQQ": "QQQ", "QLD": "QLD", "UGL": "금2배"}
+        nm_ = {"QQQ": "QQQ", "QLD": "QLD", "GLD": "금1배", "UGL": "금2배"}
         st.caption(f"장기 칸: " + " · ".join(f"{nm_.get(k, k)} {v * 100:.0f}%" for k, v in x["long_mix"].items())
                    + f" — {x.get('long_at', '')} 추천({x.get('long_regime', '')}): {x.get('long_why', '')}")
     act = core.h_action_set(state, x, px, fx, tk, sig, int(x.get("reserve_days") or 1))
@@ -1673,8 +1673,8 @@ def render_h_extra_set(plan: dict, extra: list, j: int, sox_state: dict, gold_st
 
 
 def long_held_krw(fx: float) -> dict:
-    """지금 들고 있는 장기 칸 종목(QQQ·QLD·UGL) 원화 평가 — 포트폴리오(토스 등) 기준."""
-    out = {"QQQ": 0.0, "QLD": 0.0, "UGL": 0.0}
+    """지금 들고 있는 장기 칸 종목(QQQ·QLD·GLD) 원화 평가 — 포트폴리오(토스 등) 기준."""
+    out = {"QQQ": 0.0, "QLD": 0.0, "GLD": 0.0}
     try:
         hold_df, _ = load_portfolio(backend())
         if hold_df is None or hold_df.empty:
@@ -1695,7 +1695,7 @@ def render_long_recommend(fx: float, slot_krw: float, key: str) -> dict:
     chk = load_settings("long_slot_check", backend()) or {}
     held = long_held_krw(fx)
     rec = core.long_slot_recommend(chk, held, slot_krw)
-    nm = {"QQQ": "QQQ", "QLD": "QLD", "UGL": "금2배(UGL)"}
+    nm = {"QQQ": "QQQ", "QLD": "QLD", "GLD": "금1배(GLD)"}
     st.markdown(f"**추천: {rec['regime']} · {rec['label']}** — {rec['why']}")
     st.markdown("이번 칸 나누기: " + " · ".join(f"{nm[k]} {v * 100:.0f}% ({v * slot_krw:,.0f}원)" for k, v in rec["new_slot"].items())
                 + "  \n넣은 뒤 전체 장기 칸: " + " · ".join(f"{nm[k]} {v * 100:.0f}%" for k, v in rec["after"].items() if v > 0))
@@ -1714,7 +1714,7 @@ def render_h_add_set(plan: dict, extra: list) -> None:
         st.caption("지금 발굴 순위: " + " · ".join(f"{rk[k]['rank']}위 {k}" for k in top))
     c = st.columns(3)
     res = c[0].selectbox("대기금 종목", list(core.H_RESERVE_TICKERS), key="hs_new_res",
-                         format_func=lambda t: {"SOXL": "SOXL (반도체 신호)", "UGL": "UGL 금 2배 (금 신호)"}.get(t, t))
+                         format_func=lambda t: {"SOXL": "SOXL (반도체 신호)", "UGL": "UGL 금 2배 (금 신호) · PTP: 팔 때 10% 원천징수", "GLD": "GLD 금 1배 (금 신호)"}.get(t, t))
     rd = c[1].selectbox("대기금 사는 방법", [20, 1], key="hs_new_rd", format_func=lambda v: "20거래일에 나눠 (검증 추천)" if v > 1 else "한 번에")
     nm = c[2].text_input("이름", f"{n}세트", key="hs_new_nm")
     st.caption("무한매수는 SOXL로 시작해요. 대기금 신호는 종목에 맞춰 자동(SOXL → 반도체 지수, UGL → 금). "
@@ -1730,7 +1730,7 @@ def render_h_add_set(plan: dict, extra: list) -> None:
 
 
 def render_long_slot_check() -> None:
-    """장기 칸 후보(QLD 50 : 금2배 50)를 실제 ETF로 모의 · 전제(나스닥·금 상관) 점검."""
+    """장기 칸 후보(QQQ 50 · QLD 25 · 금1배 25)를 실제 ETF로 모의 · 전제(나스닥·금 상관) 점검."""
     d = load_settings("long_slot_check", backend()) or {}
     if not d:
         st.caption("첫 점검 결과가 아직 없어요. 매주 토요일 아침 자동으로 돌아요.")
@@ -1739,14 +1739,14 @@ def render_long_slot_check() -> None:
     m = st.columns(4)
     if p:
         m[0].metric("모의 QQQ 100", f"{p['QQQ']:.3f}배", f"{p['from']}부터 {p['days']}거래일", delta_color="off", delta_arrow="off", border=True)
-        m[1].metric("모의 QLD·금2배", f"{p['MIX']:.3f}배", f"{(p['MIX'] - p['QQQ']) * 100:+.1f}%p vs QQQ", delta_color="off", delta_arrow="off", border=True)
+        m[1].metric("모의 기본 조합", f"{p['MIX']:.3f}배", f"{(p['MIX'] - p['QQQ']) * 100:+.1f}%p vs QQQ", delta_color="off", delta_arrow="off", border=True)
     m[2].metric("나스닥·금 상관 (1년)", f"{c.get('1y', float('nan')):.2f}", f"3개월 {c.get('3m', float('nan')):.2f} · 과거 평균 {c.get('all', float('nan')):.2f}",
                 delta_color="off", delta_arrow="off", border=True)
     m[3].metric("최근 6달 중 둘 다 내린 달", f"{d.get('both_down_6m', 0)}번", "4번 이상이면 경고", delta_color="off", delta_arrow="off", border=True)
     if p.get("series"):
-        st.line_chart(pd.DataFrame(p["series"]).set_index("d").rename(columns={"MIX": "QLD·금2배"}), height=200)
+        st.line_chart(pd.DataFrame(p["series"]).set_index("d").rename(columns={"MIX": "기본 조합"}), height=200)
     if hist:
-        st.dataframe(pd.DataFrame([{"기간": k, "QLD·금2배 중앙": v["MIX_med"], "QLD·금2배 나쁜 5%": v["MIX_p5"],
+        st.dataframe(pd.DataFrame([{"기간": k, "기본 조합 중앙": v["MIX_med"], "기본 조합 나쁜 5%": v["MIX_p5"],
                                     "QQQ 중앙": v["QQQ_med"], "QQQ 나쁜 5%": v["QQQ_p5"]} for k, v in hist.items()]),
                      hide_index=True, width="stretch")
     for w in d.get("warn") or []:
@@ -1812,7 +1812,7 @@ def render_h_plan(plan: dict, journal: pd.DataFrame, price: float, fx: float) ->
         with st.expander(f"모의 세트 vs 내 1세트 · 규칙 {core.RULESET_CURRENT['version']}대로만 굴린 4,000만", expanded=False,
                          icon=":material/compare_arrows:"):
             render_paper_vs_actual(plan, journal, fx, float(prog["지금(원)"].iloc[-1]))
-        with st.expander("장기 칸 추천 · 앞으로 검증 (QQQ · QLD · 금2배)", expanded=False, icon=":material/monitoring:"):
+        with st.expander("장기 칸 추천 · 앞으로 검증 (QQQ · QLD · 금1배)", expanded=False, icon=":material/monitoring:"):
             held_ = long_held_krw(fx)
             render_long_recommend(fx, max(0.0, 10_000_000 - sum(held_.values())), "s1")
             st.divider()

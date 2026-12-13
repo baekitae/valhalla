@@ -1,4 +1,4 @@
-"""장기 칸 앞으로 검증: QQQ 100 vs QLD 50 : 금2배(UGL) 50 — 실제 ETF 가격으로 매주.
+"""장기 칸 앞으로 검증: QQQ 100 vs QQQ 50 · QLD 25 · 금1배(GLD) 25 — 실제 ETF 가격으로 매주.
 
 1) 모의 장기 칸: 시작일부터 1,000만을 24개월 나눠 사고 보유(둘 다 같은 날, 같은 방식)
 2) 전제 점검: 나스닥(QQQ)과 금(GLD)의 하루 수익률 상관 — 최근 1년·3개월 (과거 평균 ≈ 0)
@@ -22,7 +22,7 @@ from qqq_mix import gold_spliced, mix_dca  # noqa: E402
 
 KEY = "long_slot_check"
 START = "2026-12-08"
-MIX = {"QLD": 0.5, "UGL": 0.5}
+MIX = {"QQQ": 0.5, "QLD": 0.25, "GLD": 0.25}   # 기본 조합 · 금은 1배(GLD, PTP 아님)
 
 
 def main() -> int:
@@ -31,9 +31,9 @@ def main() -> int:
     rate = fred_rate()
     rate = rate if len(rate) else 0.02
     qqq, qld, ugl, gld = close("QQQ", True), close("QLD", True), close("UGL", True), close("GLD", True)
-    real = {"QQQ": qqq, "QLD": qld, "UGL": ugl}
+    real = {"QQQ": qqq, "QLD": qld, "UGL": ugl, "GLD": gld}
     # 1) 모의 장기 칸 (실제 ETF)
-    idx = qqq.index.intersection(qld.index).intersection(ugl.index)
+    idx = qqq.index.intersection(qld.index).intersection(gld.index)
     seg = idx[idx >= START]
     paper = {}
     if len(seg) >= 1:
@@ -52,7 +52,7 @@ def main() -> int:
     both_down_6m = int(((m["q"] < 0) & (m["g"] < 0)).iloc[-6:].sum())
     # 3) 과거 범위 (합성, 2000-08~): 시작 뒤 1년 · 2년
     px = {"QQQ": qqq, "QLD": core.synth_leveraged(qqq, 2.0, 0.0095, rate),
-          "UGL": core.synth_leveraged(gold_spliced(), 2.0, 0.0095, rate)}
+          "UGL": core.synth_leveraged(gold_spliced(), 2.0, 0.0095, rate), "GLD": gold_spliced()}
     hidx = qqq.index.intersection(px["UGL"].dropna().index)
     hist = {}
     for y in (1, 2):

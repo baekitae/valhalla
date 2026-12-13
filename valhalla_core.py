@@ -5757,10 +5757,11 @@ def tax_cover_alert(est_tax_krw: float, reserve_cash_krw: float) -> dict | None:
 
 LONG_MIXES = {
     "방어": {"QQQ": 1.0},
-    "기본": {"QQQ": 0.5, "QLD": 0.25, "UGL": 0.25},
-    "공격": {"QQQ": 0.0, "QLD": 0.5, "UGL": 0.5},
+    "기본": {"QQQ": 0.5, "QLD": 0.25, "GLD": 0.25},
+    "공격": {"QQQ": 0.0, "QLD": 0.5, "GLD": 0.5},
 }
-LONG_MIX_LABEL = {"방어": "QQQ 100", "기본": "QQQ 50 · QLD 25 · 금2배 25", "공격": "QLD 50 · 금2배 50"}
+# 금은 1배(GLD): 금2배(UGL)는 PTP라 팔 때 매도 금액 10% 원천징수 · 국내 증권사 매수 제한도 있어 매달 사 모으기 어려움
+LONG_MIX_LABEL = {"방어": "QQQ 100", "기본": "QQQ 50 · QLD 25 · 금1배(GLD) 25", "공격": "QLD 50 · 금1배(GLD) 50"}
 
 
 def long_slot_regime(check: dict) -> tuple[str, str]:
@@ -5786,7 +5787,7 @@ def long_slot_recommend(check: dict, held_krw: dict | None = None, slot_krw: flo
     전체가 목표 비율에 가까워지도록 새 칸을 나눔(팔지 않으니 모자란 쪽부터)."""
     regime, why = long_slot_regime(check)
     tgt = LONG_MIXES[regime]
-    held = {k: float((held_krw or {}).get(k) or 0) for k in ("QQQ", "QLD", "UGL")}
+    held = {k: float((held_krw or {}).get(k) or 0) for k in ("QQQ", "QLD", "GLD")}
     total = sum(held.values()) + slot_krw
     need = {k: max(0.0, tgt.get(k, 0.0) * total - held[k]) for k in held}
     sn = sum(need.values())
@@ -5953,7 +5954,7 @@ def signals_job_overdue(last_ran: pd.Timestamp, now: pd.Timestamp, hour: int = 6
 
 H_SETS_KEY = "h_sets"         # 2세트부터: [{name, inf, reserve, signal, reserve_days, 금액들...}]
 H_SIGNALS = {"sox": "반도체 지수", "gold": "금(GLD)"}
-H_RESERVE_TICKERS = {"SOXL": "sox", "UGL": "gold"}   # 대기금 종목 → 기본 신호
+H_RESERVE_TICKERS = {"SOXL": "sox", "GLD": "gold", "UGL": "gold"}   # 대기금 종목 → 기본 신호
 
 
 def h_set_default(n: int, reserve: str = "SOXL") -> dict:
