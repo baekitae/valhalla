@@ -1830,6 +1830,21 @@ def render_h_plan(plan: dict, journal: pd.DataFrame, price: float, fx: float) ->
                     m[i_].metric(n_, f"{v_:,.0f}원", border=True)
                 st.caption(f"지금 QQQ {q_now:,.0f}원 / 1,000만 · 대기금 {r_now:,.0f}원 / 2,000만 기준. 한쪽이 차면 넘친 만큼 다른 쪽, "
                            "둘 다 차면 2세트 모으는 돈이에요. 넣은 뒤에는 아래 'H안 금액 고치기'에서 숫자를 바꿔 주세요.")
+            st.divider()
+            st.markdown("**이익만큼 옛 SOXL 줄이기 (규칙 11 · 매달 말)**")
+            c2 = st.columns(4)
+            prof = c2[0].number_input("이번 달 무한매수 이익(원)", 0, 1_000_000_000, 0, 10_000, key="trim_prof")
+            px_now = (load_snapshot(("SOXL",)).get("SOXL") or (np.nan,))[0]
+            pxv = c2[1].number_input("SOXL 가격($)", 0.0, 1000.0, float(px_now) if pd.notna(px_now) else 30.0, 0.1, key="trim_px")
+            avg = c2[2].number_input("옛 계좌 평단($)", 0.0, 1000.0, 164.2326, 0.01, key="trim_avg")
+            fxv = c2[3].number_input("환율", 800.0, 2500.0, float(fx), 1.0, key="trim_fx")
+            if prof:
+                tr = core.trim_old_shares(prof, pxv, avg, fxv)
+                sp2 = core.funding_split(tr["proceeds"], q_now, r_now, h, "outside")
+                st.markdown(f"옛 SOXL **{tr['shares']}주** 매도 (다시 사지 않음) → 확정 손실 {tr['loss']:,.0f}원 "
+                            f"(주당 {tr['loss_per_share']:,.0f}원) · 판 돈 {tr['proceeds']:,.0f}원 → "
+                            + " · ".join(f"{k} {v:,.0f}원" for k, v in sp2.items() if v))
+                st.caption("손실이 이익을 넘지 않게 주수를 내림했어요. 실제 세금은 살 때·팔 때 환율로 계산되니, 정확한 손실은 손실 확정 계산(매매 일지 기준)으로 확인하세요.")
         with st.expander("H안 금액 고치기 (대기금 · 추세 보유 주식 · QQQ)", expanded=False):
             c = st.columns(4)
             res = c[0].number_input("대기금 현금(원)", 0, 1_000_000_000, int(h["reserve_cash_krw"] or 0), 100_000, key="h_res")

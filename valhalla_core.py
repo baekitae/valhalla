@@ -5689,7 +5689,7 @@ def ruleset_fingerprint(R: dict | None = None) -> str:
 
 
 FUNDING_RULES = {
-    "version": "자금 v1", "effective": "2026-12-06",
+    "version": "자금 v1.1", "effective": "2026-12-13",
     "note": "매매 규칙(언제 사고팔지)과 따로 · 돈을 어디에 둘지만 정해요. v2027.2의 '이익은 QQQ로'·'QQQ 1,000만 24개월 분할'은 이 규칙으로 대신해요 "
             "(지금 굴릴 원금 1,000만이 없어서 QQQ는 이익금으로 채움).",
     "rules": [
@@ -5704,6 +5704,8 @@ FUNDING_RULES = {
         "안전장치: 올해 예상 세금이 대기금 현금보다 커지면 알림 → 그 차이만큼 미리 떼어 원화 파킹",
         "한쪽이 차면 다른 쪽으로(QQQ 1,000만 차면 그 몫도 대기금) · 둘 다 차면 '2세트 모으는 돈' → 2세트 무한매수 1,000만부터. "
         "모으는 돈도 대기금과 같은 신호로 굴림(켜지면 20분할 SOXL, 꺼지면 팔고 달러 RP) · 1,000만 차고 현금 상태이고 1세트 30회차쯤이면 2세트 시작",
+        "이익만큼 옛 SOXL 줄이기: 매달 말, 그 달 무한매수 이익만큼 손실이 나는 옛 SOXL(평단 높은 계좌)을 팔고 다시 사지 않음 → 세금 0에 가깝게 "
+        "옛 비중을 줄임. 판 돈은 바깥 돈처럼 다룸(1세트 대기금 → 다 차면 2세트 무한매수). 12월 손실 확정은 올해 손익이 0(공제 250만 감안)이 되는 만큼만",
     ],
 }
 
@@ -5724,6 +5726,18 @@ def funding_split(amount_krw: float, qqq_krw: float, reserve_krw: float, h: dict
     q += q2
     left -= q2
     return {"QQQ": round(q), "대기금": round(r), "2세트 모으는 돈": round(left)}
+
+
+def trim_old_shares(profit_krw: float, price_usd: float, avg_cost_usd: float, fx: float, held: int | None = None) -> dict:
+    """자금 규칙 11: 이번 달 무한매수 이익만큼 손실이 나는 옛 SOXL 주수(올림 없이 내림 — 손실이 이익을 넘지 않게)."""
+    loss_per = (float(avg_cost_usd) - float(price_usd)) * float(fx)
+    if profit_krw <= 0 or loss_per <= 0:
+        return {"shares": 0, "loss_per_share": round(loss_per), "loss": 0, "proceeds": 0}
+    n = int(float(profit_krw) // loss_per)
+    if held is not None:
+        n = min(n, int(held))
+    return {"shares": n, "loss_per_share": round(loss_per), "loss": round(n * loss_per),
+            "proceeds": round(n * float(price_usd) * float(fx))}
 
 
 def tax_cover_alert(est_tax_krw: float, reserve_cash_krw: float) -> dict | None:

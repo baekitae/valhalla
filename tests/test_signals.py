@@ -1100,3 +1100,10 @@ def test_two_year_peak_states():
     assert t["state"] == "고점 꺾임 확인" and t["days_since_peak"] == 60
     v2 = np.r_[np.linspace(3.5, 4.8, 185), np.linspace(4.78, 4.66, 15)]
     assert core.two_year_peak(pd.Series(v2, idx))["state"].startswith("꺾이는 중")
+
+
+def test_trim_old_shares():
+    r = core.trim_old_shares(1_000_000, 35.0, 164.2326, 1320)
+    assert r["shares"] == 5 and r["loss"] <= 1_000_000          # 주당 약 17.06만 → 5주
+    assert core.trim_old_shares(1_000_000, 200, 164.23, 1320)["shares"] == 0   # 손실 아님
+    assert core.trim_old_shares(10_000_000, 35.0, 164.2326, 1320, held=10)["shares"] == 10
