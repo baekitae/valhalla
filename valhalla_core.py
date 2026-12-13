@@ -5242,6 +5242,7 @@ SCOUT_UNIVERSE = {
     "DFEN 방산 3배": ("ITA", "DFEN", 3, 0.0095, "방산"),
     "NUGT 금광주 2배": ("GDX", "NUGT", 2, 0.0095, "금"),
     "UGL 금 2배": ("GLD", "UGL", 2, 0.0095, "금"),
+    "GLD 금 1배 (PTP 아님)": ("GLD", "GLD", 1, 0.0, "금"),
     "AGQ 은 2배": ("SLV", "AGQ", 2, 0.0095, "원자재"),
     "ERX 에너지 2배": ("XLE", "ERX", 2, 0.0095, "에너지"),
     "UCO 원유 2배": ("USO", "UCO", 2, 0.0095, "원자재"),
@@ -5251,6 +5252,9 @@ SCOUT_UNIVERSE = {
     "NVDL 엔비디아 2배": ("NVDA", "NVDL", 2, 0.0115, "단일종목"),
     "TSLL 테슬라 2배": ("TSLA", "TSLL", 2, 0.0095, "단일종목"),
 }
+# PTP(상장 파트너십): 비거주 외국인이 팔면 매도 금액의 10%를 미국에서 원천징수 (이익·손실과 무관, QN 면제 기간 제외)
+PTP_TICKERS = {"UGL", "AGQ", "UCO", "GLL", "ZSL", "SCO", "BOIL", "KOLD", "UVXY", "SVXY", "VIXY", "USO", "UNG", "BNO", "DBC", "DBA", "UUP"}
+PTP_SELL_TAX = 0.10
 # 기준: SOXL과 상관 < 0.7 · 하루 거래대금 ≥ 2,000만 달러 · (두 번째 세트로) 나쁜 5% 손실이 SOXL보다 얕고 순이익 중간 ≥ SOXL의 70%
 SCOUT_RULES = {"corr_max": 0.7, "dollar_vol_min": 20_000_000, "net_keep": 0.7}
 # 두 번째 세트 후보: 표시 이름 → (기초지수/ETF 야후 코드, 실제 레버리지 ETF, 비용, 설명)
@@ -5285,10 +5289,10 @@ class _PlanAcct:
         self.cash, self.qty, self.cost, self.buys, self.unit, self.base, self.safe = cash, 0.0, 0.0, 0, cash / splits, cash, 0.0
         self.real = 0.0
 
-    def step(self, px: float, splits: int, target: float, fee: float, fixed: bool) -> None:
+    def step(self, px: float, splits: int, target: float, fee: float, fixed: bool, sell_tax: float = 0.0) -> None:
         if self.qty > 0 and px >= self.cost / self.qty * (1 + target):
-            self.real += self.qty * px * (1 - fee) - self.cost
-            self.cash += self.qty * px * (1 - fee)
+            self.real += self.qty * px * (1 - fee - sell_tax) - self.cost
+            self.cash += self.qty * px * (1 - fee - sell_tax)
             self.qty = self.cost = 0.0
             self.buys = 0
             if fixed and self.cash > self.base:
@@ -5314,8 +5318,10 @@ class _PlanAcct:
 def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = None, splits: int = 60,
              target: float = 0.10, fee: float = 0.0025, extra_max: int = 2, months: int = 24, keep: bool = False,
              reserve_days: int = 1, reserve: pd.Series | None = None, alt: pd.Series | None = None,
-             alt_on: pd.Series | None = None, deposit_at_start: bool = False) -> dict:
-    """plan: 'A' = 40분할 1계좌 + 익절 2번마다 새 돈 1로 계좌 추가(최대 8)
+             alt_on: pd.Series | None = None, deposit_at_start: bool = False,
+             inf_sell_tax: float = 0.0, res_sell_tax: float = 0.0) -> dict:
+    """inf_sell_tax/res_sell_tax: 무한매수·대기금 종목을 팔 때 매도 금액에서 떼는 몫(PTP 10% 등).
+    plan: 'A' = 40분할 1계좌 + 익절 2번마다 새 돈 1로 계좌 추가(최대 8)
              'D' = 60분할 SOXL 1계좌(고정) + QQQ 1 적립
              'G' = D + 추세 켜짐이면 SOXL 계좌를 새로 최대 extra_max개 더(1씩), 꺼지면 그 계좌를 정리해 대기금으로.
     단위: 계좌 1개 = 1. 돌려주는 것: 넣은 돈 대비 배수·순이익(단위)·최악 순손실·최대 계좌 수."""
@@ -5348,11 +5354,11 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
     eq, dep, rz = np.empty(len(idx)), np.empty(len(idx)), np.empty(len(idx))
     for i, px in enumerate(lp):
         q0 = accts[0].qty
-        accts[0].step(px, sp, target, fee, fixed=(plan != "A"))
+        accts[0].step(px, sp, target, fee, fixed=(plan != "A"), sell_tax=inf_sell_tax)
         if plan == "A" and q0 > 0 and accts[0].qty == 0:
             wins += 1
         for a in extra:
-            a.step(px, sp, target, fee, fixed=True)
+            a.step(px, sp, target, fee, fixed=True, sell_tax=inf_sell_tax)
         if plan == "A":
             if q0 > 0 and accts[0].qty == 0 and wins % 2 == 0 and len(extra) < 7:
                 extra.append(_PlanAcct(1.0, sp))
@@ -5387,8 +5393,8 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
             if want and pool <= 1e-9 and hold_q == 0 and hold_a == 0 and new_in == 0:
                 new_in, deposited, pool = extra_max, deposited + extra_max, float(extra_max)
             if hold_q > 0 and want != "main":
-                pool += hold_q * rp[i] * (1 - fee)
-                res_real += hold_q * rp[i] * (1 - fee) - hq_cost
+                pool += hold_q * rp[i] * (1 - fee - res_sell_tax)
+                res_real += hold_q * rp[i] * (1 - fee - res_sell_tax) - hq_cost
                 hold_q, tranche, hq_cost = 0.0, 0.0, 0.0
                 n_sw += 1
             if hold_a > 0 and want != "alt":
@@ -5473,7 +5479,8 @@ def sim_multi_sets(base: pd.Series, sets: list, plan: str = "H", at: int = 30, k
         starts.append(k)
         rv = x.get("reserve")
         r = sim_plan(x["lev"].reindex(idx[k:]), base.reindex(idx[k:]), plan, x["on"], keep=True, reserve_days=x.get("reserve_days", 1),
-                     reserve=rv.reindex(idx[k:]) if rv is not None else None)
+                     reserve=rv.reindex(idx[k:]) if rv is not None else None,
+                     inf_sell_tax=x.get("inf_sell_tax", 0.0), res_sell_tax=x.get("res_sell_tax", 0.0))
         if not r:
             return {}
         eq[k:] += r["eq"]
@@ -5518,6 +5525,8 @@ def scout_rank(cands: dict, rules: dict | None = None) -> dict:
             why.append("손실 방어가 SOXL보다 못함")
         if x.get("category") == "단일종목":
             why.append("단일종목 (회사 하나에 집중 · 결과를 알고 고른 효과)")
+        if x.get("ptp"):
+            why.append("PTP: 팔 때마다 매도 금액 10% 원천징수 (사고팔기 반복하는 세트에 부적합)")
         if why or best is None:
             out[k] = {"rank": None, "struct": None, "score": None, "note": "탈락: " + " · ".join(why)}
         else:

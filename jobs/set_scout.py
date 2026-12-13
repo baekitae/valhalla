@@ -124,8 +124,10 @@ def main() -> int:
         a_sum, a_cr = base_cache[key]
         structs = {"a": {"summary": a_sum, "crises": a_cr}}
         if under != "^SOX":
-            b_sum, b_cr = run_sets({"lev": s1, "on": on, "reserve": L, "reserve_days": 20, "stagger": True}, ix)
-            c_sum, c_cr = run_sets({"lev": L, "on": on, "reserve_days": 20, "stagger": True}, ix)
+            tax = core.PTP_SELL_TAX if etf in core.PTP_TICKERS else 0.0     # PTP: 팔 때 매도 금액 10%
+            b_sum, b_cr = run_sets({"lev": s1, "on": on, "reserve": L, "reserve_days": 20, "stagger": True, "res_sell_tax": tax}, ix)
+            c_sum, c_cr = run_sets({"lev": L, "on": on, "reserve_days": 20, "stagger": True,
+                                    "inf_sell_tax": tax, "res_sell_tax": tax}, ix)
             structs["b"] = {"summary": b_sum, "crises": b_cr}
             structs["c"] = {"summary": c_sum, "crises": c_cr}
         # 실제 가격 (2025-03~)
@@ -155,7 +157,7 @@ def main() -> int:
                      "corr_down": float(down["a"].corr(down["b"])), "dollar_vol": dv,
                      "liquid": bool(dv is not None and dv >= rules["dollar_vol_min"]),
                      "low_corr": bool(both["a"].corr(both["b"]) < rules["corr_max"]),
-                     "trend_on_now": bool(on.iloc[-1]), "infinite": inf, "structs": structs, "real": realr, "passes": passes}
+                     "trend_on_now": bool(on.iloc[-1]), "ptp": etf in core.PTP_TICKERS, "infinite": inf, "structs": structs, "real": realr, "passes": passes}
         print(name, key, f"corr {out[name]['corr']:.2f}", f"vol {vol:.2f}", f"dv {dv}", inf.get("median_final"),
               {k: (v.get("summary") or {}).get("p5_worst_net") for k, v in structs.items()},
               {k: (v.get("summary") or {}).get("median_net") for k, v in structs.items()}, passes, realr)

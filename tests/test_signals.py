@@ -1107,3 +1107,15 @@ def test_trim_old_shares():
     assert r["shares"] == 5 and r["loss"] <= 1_000_000          # 주당 약 17.06만 → 5주
     assert core.trim_old_shares(1_000_000, 200, 164.23, 1320)["shares"] == 0   # 손실 아님
     assert core.trim_old_shares(10_000_000, 35.0, 164.2326, 1320, held=10)["shares"] == 10
+
+
+def test_ptp_sell_tax_lowers_result():
+    idx = pd.bdate_range("2020-01-01", periods=600)
+    rng = np.random.default_rng(3)
+    lev = pd.Series(100 * np.cumprod(1 + rng.normal(0.001, 0.04, len(idx))), idx)
+    base = pd.Series(100 * np.cumprod(1 + rng.normal(0.0004, 0.01, len(idx))), idx)
+    on = pd.Series(np.tile([True] * 30 + [False] * 30, 10), idx)
+    a = core.sim_plan(lev, base, "H", on)
+    b = core.sim_plan(lev, base, "H", on, inf_sell_tax=0.10, res_sell_tax=0.10)
+    assert b["final"] < a["final"]
+    assert "UGL" in core.PTP_TICKERS and "SOXL" not in core.PTP_TICKERS

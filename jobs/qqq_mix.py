@@ -1,6 +1,7 @@
 """H안 QQQ 칸 조합 비교: QQQ · QLD(나스닥 2배) · UGL(금 2배)을 여러 비율로.
 
 규칙: 칸 1,000만을 24개월 나눠 사는데 매달 조합 비율대로 나눠 사고, 다시 맞추지 않고(팔지 않고) 보유.
+UGL(금2배)은 PTP라 끝에 팔 때 그 몫의 10%를 뺌(원천징수). 금1배(GLD, PTP 아님)도 비교.
 금은 GLD(2004-11~) 앞을 금 선물(GC=F, 2000-08~)로 이어 붙여 닷컴 하락 일부도 들어가게 함. 2배는 합성(보수 0.95% · 차입금리).
 1) 칸만: 5·10년 창 · 위기 시작  2) 세트 전체(H안, 대기금 20분할): 5년 창 · 위기 시작
 결과 → valhalla_portfolio_settings 'qqq_mix'."""
@@ -29,6 +30,10 @@ MIXES = {
     "QLD 50 · 금2배 50": {"QLD": 0.5, "UGL": 0.5},
     "QQQ·QLD·금2배 1/3씩": {"QQQ": 1 / 3, "QLD": 1 / 3, "UGL": 1 / 3},
     "QQQ 50 · QLD 25 · 금2배 25": {"QQQ": 0.5, "QLD": 0.25, "UGL": 0.25},
+    "QQQ 50 · QLD 25 · 금1배 25": {"QQQ": 0.5, "QLD": 0.25, "GLD": 0.25},
+    "QLD 50 · 금1배 50": {"QLD": 0.5, "GLD": 0.5},
+    "QLD 70 · 금1배 30": {"QLD": 0.7, "GLD": 0.3},
+    "QQQ 70 · 금1배 30": {"QQQ": 0.7, "GLD": 0.3},
     "금2배 100 (참고)": {"UGL": 1.0},
 }
 
@@ -53,13 +58,18 @@ def mix_dca(px: dict, w: dict, idx) -> np.ndarray:
     return sum(wt * core._dca_equity(px[k].reindex(idx).ffill(), 24, 0.0025) for k, wt in w.items())
 
 
+def ptp_cut(px, w, seg) -> float:
+    """끝에 팔 때 PTP(금2배 UGL) 몫의 10% 원천징수."""
+    return 0.10 * w.get("UGL", 0.0) * float(core._dca_equity(px["UGL"].reindex(seg).ffill(), 24, 0.0025)[-1]) if w.get("UGL") else 0.0
+
+
 def slot_stats(px, w, idx, years) -> dict:
     n = 252 * years
     rows = []
     for s in range(0, len(idx) - n, 21):
         seg = idx[s:s + n]
         eq = mix_dca(px, w, seg)
-        rows.append({"final": float(eq[-1]), "mdd": float((eq / np.maximum.accumulate(eq) - 1).min()), "low": float(eq.min())})
+        rows.append({"final": float(eq[-1] - ptp_cut(px, w, seg)), "mdd": float((eq / np.maximum.accumulate(eq) - 1).min()), "low": float(eq.min())})
     df = pd.DataFrame(rows)
     return {"n": int(len(df)), "median": float(df["final"].median()), "p5": float(df["final"].quantile(0.05)),
             "loss_share": float((df["final"] < 1).mean()), "median_mdd": float(df["mdd"].median()),
@@ -73,7 +83,7 @@ def set_run(s1, on1, px, w, seg) -> dict:
     i2 = r["idx"]
     eq = r["eq"] - core._dca_equity(px["QQQ"].reindex(i2).ffill(), 24, 0.0025) + mix_dca(px, w, i2)
     net = eq - r["dep"]
-    return {"final": float(eq[-1] / r["dep"][-1]), "worst_net": float(net.min()),
+    return {"final": float((eq[-1] - ptp_cut(px, w, i2)) / r["dep"][-1]), "worst_net": float(net.min()),
             "mdd": float((eq / np.maximum.accumulate(eq) - 1).min())}
 
 
@@ -85,7 +95,8 @@ def main() -> int:
     sox = close("^SOX", False)
     qqq = close("QQQ", True)
     gold = gold_spliced()
-    px = {"QQQ": qqq, "QLD": core.synth_leveraged(qqq, 2.0, 0.0095, rate), "UGL": core.synth_leveraged(gold, 2.0, 0.0095, rate)}
+    px = {"QQQ": qqq, "QLD": core.synth_leveraged(qqq, 2.0, 0.0095, rate), "UGL": core.synth_leveraged(gold, 2.0, 0.0095, rate),
+          "GLD": gold}   # GLD 가격 자체(보수 이미 반영) · 2004 전은 금 선물
     idx = qqq.index.intersection(px["UGL"].dropna().index)
     s1 = core.synth_leveraged(sox, 3.0, 0.0095, rate)
     on1 = core.trend_signal(sox)
@@ -98,7 +109,7 @@ def main() -> int:
             seg = idx[idx >= d][:1260]
             if len(seg) >= 60 and (seg[0] - pd.Timestamp(d)).days <= 10:
                 eq = mix_dca(px, w, seg)
-                slot_cr[c] = {"final": float(eq[-1]), "low": float(eq.min()), "years": round(len(seg) / 252, 1)}
+                slot_cr[c] = {"final": float(eq[-1] - ptp_cut(px, w, seg)), "low": float(eq.min()), "years": round(len(seg) / 252, 1)}
         rows = []
         for s in range(0, len(sidx) - 1260, 21):
             r = set_run(s1, on1, px, w, sidx[s:s + 1260])
