@@ -29,7 +29,7 @@ import valhalla_core as core
 
 # Streamlit Cloud는 코드가 바뀌어도 이미 불러온 모듈을 메모리에 남겨 둘 수 있습니다.
 # 새 함수가 없으면(= 예전 버전) 계산 모듈을 다시 불러옵니다.
-REQUIRED_CORE_VERSION = "2026.12.13-1"
+REQUIRED_CORE_VERSION = "2026.12.06-1"
 if getattr(core, "CORE_VERSION", None) != REQUIRED_CORE_VERSION:
     core = importlib.reload(core)
 
@@ -3864,18 +3864,12 @@ def us_asof() -> pd.Timestamp:
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_fred(series: str) -> pd.DataFrame | None:
-    return core.fetch_fred_df(series)
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
 def load_signal_history(ticker: str, partner: str) -> pd.DataFrame | None:
     daily = load_long(ticker, "max", True)
     if daily is None or len(daily) < 300:
         return None
     partner_df = load_long(partner, "max", True) if partner else None
     macro = {t: load_long(t, "max", False) for t in core.MACRO_TICKERS_SIGNAL.values()}
-    macro["DGS2"] = load_fred("DGS2")
     return core.build_signal_history(daily, partner_df, macro)
 
 
@@ -3888,7 +3882,6 @@ def load_daily_signal_history(ticker: str, partner: str, asof: str) -> pd.DataFr
     daily = daily[daily.index <= pd.Timestamp(asof)]
     partner_df = load_long(partner, "max", True) if partner else None
     macro = {t: load_long(t, "max", False) for t in core.MACRO_TICKERS_SIGNAL.values()}
-    macro["DGS2"] = load_fred("DGS2")
     return core.build_daily_signal_history(daily, partner_df, macro)
 
 
@@ -4047,10 +4040,6 @@ def _signal_rows(last: pd.Series) -> pd.DataFrame:
         v = last.get(key)
         rows.append({"구분": "거시", "신호": label, "상태": "—" if pd.isna(v) else ("✅ 켜짐" if v else "⬜ 꺼짐"),
                      "기준": f"{desc} ({ticker})"})
-    for key, label, desc, ticker in core.MACRO_EXTRA:
-        v = last.get(key)
-        rows.append({"구분": "거시 · 참고", "신호": label, "상태": "—" if pd.isna(v) else ("✅ 켜짐" if v else "⬜ 꺼짐"),
-                     "기준": f"{desc} (FRED {ticker})"})
     return pd.DataFrame(rows)
 
 

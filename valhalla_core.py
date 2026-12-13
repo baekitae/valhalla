@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.12.13-1"
+CORE_VERSION = "2026.12.06-1"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -997,30 +997,6 @@ MACRO_SIGNALS = [
     ("fear_easing", "공포 진정", "VIX가 이번 주 하락했고 8주 고점보다 15% 이상 낮음", "^VIX"),
 ]
 MACRO_TICKERS_SIGNAL = {key: ticker for key, _, _, ticker in MACRO_SIGNALS}
-# 참고 신호: 표에는 보이지만 점수(macro_score)에는 넣지 않음 — 검증된 점수 체계를 바꾸지 않으려고
-MACRO_EXTRA = [
-    ("rate2y_peak", "2년물 고점 꺾임", "미국 2년물 금리가 최근 13주 최고치보다 0.15%p 이상 낮고 4주 전보다 낮음 · 참고(점수 미포함)", "DGS2"),
-]
-
-
-def fetch_fred_df(series: str, timeout: int = 20) -> pd.DataFrame | None:
-    """FRED 일간 시계열 → Close 열 DataFrame (실패하면 None)."""
-    import io
-    import urllib.request
-    try:
-        raw = urllib.request.urlopen(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series}", timeout=timeout).read().decode()
-        df = pd.read_csv(io.StringIO(raw))
-        s = pd.to_numeric(df.iloc[:, 1], errors="coerce")
-        out = pd.DataFrame({"Close": s.values}, index=pd.to_datetime(df.iloc[:, 0])).dropna()
-        return out if len(out) else None
-    except Exception:
-        return None
-
-
-def rate2y_peak_signal(y2_weekly: pd.Series) -> pd.Series:
-    """2년물 고점 꺾임: 최근 13주 최고치보다 0.15%p 이상 낮고, 4주 전보다 낮음."""
-    peak = y2_weekly.rolling(13, min_periods=13).max()
-    return ((y2_weekly <= peak - 0.15) & (y2_weekly < y2_weekly.shift(4))).where(peak.notna() & y2_weekly.shift(4).notna())
 HORIZONS = (4, 12)          # 주 단위 예측 기간
 TEST_WEEKS = 104            # 최근 2년 = 검증 구간
 SHRINK_K = 10               # 표본이 적은 점수는 전체 평균 쪽으로 당겨 과신을 막음
@@ -1120,8 +1096,6 @@ def macro_signal_table(macro_daily: dict[str, pd.DataFrame | None], index: pd.Da
         out["fear_easing"] = ((vix < vix.shift(1)) & (vix <= peak * 0.85)).where(peak.notna() & vix.shift(1).notna())
     else:
         out["fear_easing"] = np.nan
-    y2 = weekly_close("DGS2")
-    out["rate2y_peak"] = rate2y_peak_signal(y2) if y2 is not None else np.nan
     keys = [k for k, _, _, _ in MACRO_SIGNALS]
     out["macro_score"] = out[keys].apply(lambda r: int(sum(bool(v) for v in r if pd.notna(v))), axis=1)
     out["macro_valid"] = out[keys].notna().sum(axis=1)

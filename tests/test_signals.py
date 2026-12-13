@@ -1100,14 +1100,3 @@ def test_two_year_peak_states():
     assert t["state"] == "고점 꺾임 확인" and t["days_since_peak"] == 60
     v2 = np.r_[np.linspace(3.5, 4.8, 185), np.linspace(4.78, 4.66, 15)]
     assert core.two_year_peak(pd.Series(v2, idx))["state"].startswith("꺾이는 중")
-
-
-def test_rate2y_peak_signal():
-    idx = pd.date_range("2026-01-02", periods=20, freq="W-FRI")
-    y = pd.Series([4.0] * 10 + [4.9, 4.9, 4.8, 4.7, 4.6, 4.5, 4.6, 4.95, 4.9, 4.85], index=idx)
-    s = core.rate2y_peak_signal(y)
-    assert pd.isna(s.iloc[5])                  # 13주 안 됨
-    assert bool(s.iloc[15])                    # 4.5 ≤ 4.9−0.15 그리고 4주 전(4.9)보다 낮음
-    assert not bool(s.iloc[17])                # 새 고점 4.95
-    m = core.macro_signal_table({"DGS2": pd.DataFrame({"Close": y}, index=idx)}, idx)
-    assert "rate2y_peak" in m and int(m["macro_score"].max()) == 0   # 점수에는 안 들어감
