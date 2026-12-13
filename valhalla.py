@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import tempfile
+import time
 import warnings
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -424,19 +425,33 @@ def load_long(ticker: str, period: str = "5y", adjusted: bool = False) -> pd.Dat
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
+def _fred_cached(series_id: str) -> pd.Series:
+    """성공한 결과만 캐시 (실패는 예외로 넘겨서 캐시에 안 남김)."""
+    last = None
+    for _ in range(3):
+        try:
+            df = pd.read_csv(core.FRED_CSV.format(sid=series_id), na_values=".")
+            df.iloc[:, 0] = pd.to_datetime(df.iloc[:, 0])
+            s = pd.to_numeric(df.set_index(df.columns[0]).iloc[:, 0], errors="coerce").dropna()
+            if len(s):
+                return s
+        except Exception as exc:
+            last = exc
+        time.sleep(1.5)
+    raise RuntimeError(f"FRED {series_id} 실패: {last}")
+
+
 def load_fred(series_id: str) -> pd.Series | None:
-    """미국 연준(FRED) 공개 CSV. 실패하면 None."""
+    """미국 연준(FRED) 공개 CSV. 실패하면 None (다음 화면에서 다시 시도)."""
     try:
-        df = pd.read_csv(core.FRED_CSV.format(sid=series_id), na_values=".")
-        df.iloc[:, 0] = pd.to_datetime(df.iloc[:, 0])
-        return pd.to_numeric(df.set_index(df.columns[0]).iloc[:, 0], errors="coerce").dropna()
+        return _fred_cached(series_id)
     except Exception:
         LOGGER.exception("FRED %s 불러오기 실패", series_id)
         return None
 
 
 @st.cache_data(ttl=3 * 3600, show_spinner=False)
-def load_check_inputs(v: str = "2") -> dict:
+def load_check_inputs(v: str = "3") -> dict:
     """반등 체크리스트 입력: 10년물·VIX(야후), 신용 스프레드·하이일드·근원 PCE(FRED)."""
     def close(t):
         d = load_long(t, "max", False)
@@ -449,7 +464,7 @@ def load_check_inputs(v: str = "2") -> dict:
 def render_two_year() -> None:
     """미국 2년물 금리 고점 꺾임 (참고 지표)."""
     section("미국 2년물 국채 금리 · 고점 꺾임", "연준 정책을 가장 먼저 반영하는 금리예요. 1995년에는 마지막 금리 인상보다 40일 먼저 꺾였어요.")
-    s = load_check_inputs().get("us2y")
+    s = (load_check_inputs().get("us2y") if load_check_inputs().get("us2y") is not None else load_fred(core.FRED_SERIES["us2y"]))
     t = core.two_year_peak(s) if s is not None else None
     if t is None:
         st.caption("2년물 금리(FRED DGS2)를 불러오지 못했어요.")
@@ -2106,7 +2121,7 @@ def page_briefing() -> None:
         st.warning(f"시나리오 관제를 그리지 못했어요: {exc}")
 
     try:
-        s2_ = load_check_inputs().get("us2y")
+        s2_ = (load_check_inputs().get("us2y") if load_check_inputs().get("us2y") is not None else load_fred(core.FRED_SERIES["us2y"]))
         t2_ = core.two_year_peak(s2_) if s2_ is not None else None
         if t2_:
             st.caption(f"미국 2년물 금리 {t2_['current']:.2f}% · 6개월 고점 {t2_['peak']:.2f}%({t2_['peak_date']:%m/%d})보다 "
