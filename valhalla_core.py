@@ -5319,8 +5319,9 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
              target: float = 0.10, fee: float = 0.0025, extra_max: int = 2, months: int = 24, keep: bool = False,
              reserve_days: int = 1, reserve: pd.Series | None = None, alt: pd.Series | None = None,
              alt_on: pd.Series | None = None, deposit_at_start: bool = False,
-             inf_sell_tax: float = 0.0, res_sell_tax: float = 0.0) -> dict:
-    """inf_sell_tax/res_sell_tax: 무한매수·대기금 종목을 팔 때 매도 금액에서 떼는 몫(PTP 10% 등).
+             inf_sell_tax: float = 0.0, res_sell_tax: float = 0.0, cash_rate=None) -> dict:
+    """cash_rate: H안 대기금 현금(기다리는 돈)에 붙는 연이율 (숫자 또는 날짜별 Series, 예: 3개월 국채). 기본 0.
+    inf_sell_tax/res_sell_tax: 무한매수·대기금 종목을 팔 때 매도 금액에서 떼는 몫(PTP 10% 등).
     plan: 'A' = 40분할 1계좌 + 익절 2번마다 새 돈 1로 계좌 추가(최대 8)
              'D' = 60분할 SOXL 1계좌(고정) + QQQ 1 적립
              'G' = D + 추세 켜짐이면 SOXL 계좌를 새로 최대 extra_max개 더(1씩), 꺼지면 그 계좌를 정리해 대기금으로.
@@ -5336,6 +5337,12 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
     hold_a, n_sw = 0.0, 0
     hq_cost, ha_cost, res_real = 0.0, 0.0, 0.0
     onv = on.reindex(idx).fillna(False).values if on is not None else np.zeros(len(idx), bool)
+    if cash_rate is None:
+        crv = np.zeros(len(idx))
+    elif isinstance(cash_rate, pd.Series):
+        crv = cash_rate.reindex(idx.union(cash_rate.index)).ffill().reindex(idx).fillna(0.0).values / 252
+    else:
+        crv = np.full(len(idx), float(cash_rate) / 252)
     sp = 40 if plan == "A" else splits
     accts = [_PlanAcct(1.0, sp)]
     deposited, pool, wins, peak_n, new_in, hold_q = 1.0, 0.0, 0, 1, 0, 0.0
@@ -5390,6 +5397,7 @@ def sim_plan(lev: pd.Series, base: pd.Series, plan: str, on: pd.Series | None = 
             want = "main" if onv[i] else ("alt" if (ap is not None and aon[i]) else None)
             if deposit_at_start and new_in == 0:
                 new_in, deposited, pool = extra_max, deposited + extra_max, float(extra_max)
+            pool *= 1 + crv[i]
             if want and pool <= 1e-9 and hold_q == 0 and hold_a == 0 and new_in == 0:
                 new_in, deposited, pool = extra_max, deposited + extra_max, float(extra_max)
             if hold_q > 0 and want != "main":
