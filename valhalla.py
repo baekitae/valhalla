@@ -4160,6 +4160,7 @@ def render_actions(done: pd.DataFrame, ticker: str, partner: str) -> None:
         show_chart(fig2, key="act_equity")
         st.caption("매수 신호 다음 주부터 보유, 매도 신호 다음 주부터 현금으로 가정 (편도 비용 0.1% 반영). "
                    "과거 성과는 미래를 보장하지 않으며, 이 신호는 매수·매도 권유가 아닙니다.")
+        render_signal_compare(ticker, partner, state)
     try:
         th = titan_latest("theme_radar", "US") if get_titan_engine() is not None else pd.DataFrame()
         semi = th[th["theme"] == "반도체"] if not th.empty else th
@@ -4349,6 +4350,64 @@ def cached_player_backtest(ticker: str, partner: str, rules_key: str, core_versi
 
 PLAYER_COLORS = ["#F04452", "#3182F6", "#F5A524", "#22C55E", "#A855F7", "#14B8A6", "#EC4899", "#94A3B8",
                  "#EAB308", "#06B6D4", "#F97316", "#84CC16"]
+
+
+def signal_compare_table(pos: pd.DataFrame, picked: list[str], fee_bps: float = 10) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """주별 비중표 → 고른 선수들의 누적 자본(같은 시작일) + 요약표. 이번 주 비중 × 다음 주 수익률."""
+    cols = [p for p in picked if p in pos.columns and pos[p].notna().any()]
+    if not cols:
+        return pd.DataFrame(), pd.DataFrame()
+    start = max(pos[c].first_valid_index() for c in cols)
+    p = pos[pos.index >= start]
+    ret = p["close"].pct_change().fillna(0)
+    eq, rows = {}, []
+    for c in cols:
+        w = p[c].astype(float).ffill().fillna(0).clip(0, 1)
+        held = w.shift(1).fillna(w.iloc[0])
+        turn = held.diff().abs().fillna(0)
+        e = (1 + held * ret - turn * fee_bps / 10_000).cumprod()
+        eq[c] = e
+        yrs = max((e.index[-1] - e.index[0]).days / 365.25, 1e-9)
+        cagr = (e.iloc[-1] ** (1 / yrs) - 1) * 100
+        mdd = ((e / e.cummax()) - 1).min() * 100
+        rows.append({"id": c, "누적(배)": round(float(e.iloc[-1]), 2), "연평균(%)": round(float(cagr), 1),
+                     "최대 낙폭(%)": round(float(mdd), 1),
+                     "칼마": round(float(cagr / abs(mdd)), 2) if mdd < 0 else None,
+                     "보유 비율(%)": round(float(held.mean() * 100), 0),
+                     "연 매매(회)": round(float(len(core.position_moves(w)) / yrs), 1)})
+    return pd.DataFrame(eq), pd.DataFrame(rows)
+
+
+def render_signal_compare(ticker: str, partner: str, state: dict) -> None:
+    """'신호대로 했다면'을 여러 선수(규칙 버전·그냥 보유·H안 대기금·추세 등)로 나란히."""
+    rules = [(state["version"], state["rules"])] + list(state.get("challengers", []))
+    pos = cached_player_positions(ticker, partner, json.dumps([[v, r] for v, r in rules]))
+    if pos.empty:
+        return
+    players = [c for c in pos.columns if c != "close" and pos[c].notna().any()]
+    default = [p for p in (f"rule_v{rules[0][0]}", *[f"rule_v{v}" for v, _ in rules[1:]], "hold", "h_reserve20")
+               if p in players]
+    st.markdown("**여러 선수 나란히 비교 (주봉 기준, 같은 시작일)**")
+    picked = st.multiselect("비교할 선수", players, default=default, format_func=core.player_label,
+                            key=f"sig_compare_{ticker}")
+    eq, tbl = signal_compare_table(pos, picked)
+    if eq.empty:
+        st.caption("선수를 골라 주세요.")
+        return
+    fig = go.Figure()
+    for i, c in enumerate(eq.columns):
+        fig.add_trace(go.Scatter(x=eq.index, y=eq[c], name=core.player_label(c),
+                                 line=dict(color=PLAYER_COLORS[i % len(PLAYER_COLORS)], width=2,
+                                           dash="dot" if c == "hold" else None)))
+    base_layout(fig, 320)
+    fig.update_yaxes(type="log", title_text="누적 자본 배수")
+    show_chart(fig, key=f"sig_compare_chart_{ticker}")
+    tbl["선수"] = tbl["id"].map(core.player_label)
+    st.dataframe(tbl.drop(columns=["id"])[["선수", "누적(배)", "연평균(%)", "최대 낙폭(%)", "칼마", "보유 비율(%)", "연 매매(회)"]],
+                 hide_index=True, width="stretch",
+                 column_config={"칼마": st.column_config.NumberColumn(format="%.2f", help="연평균 ÷ |최대 낙폭|. 높을수록 위험 대비 수익이 좋음")})
+    st.caption(f"고른 선수 모두 데이터가 있는 {eq.index[0]:%Y-%m}부터 같은 자금으로 계산 (이번 주 비중 × 다음 주 수익률, 편도 비용 0.1%). "
+               "마감된 주봉까지만 들어가요. 일봉으로 매일 판단했을 때 성적은 '선수 경기장 → 과거 성적 → 일봉 리그 과거 성적' 표에 있어요.")
 
 
 def render_player_chart(ticker: str, partner: str, view_start: pd.Timestamp) -> None:
