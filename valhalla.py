@@ -1817,6 +1817,8 @@ def render_h_plan(plan: dict, journal: pd.DataFrame, price: float, fx: float) ->
             render_long_recommend(fx, max(0.0, 10_000_000 - sum(held_.values())), "s1")
             st.divider()
             render_long_slot_check()
+        with st.expander("공격 칸 · TQQQ · 규칙 v2 (세트 밖, 매달 적립)", expanded=False, icon=":material/rocket_launch:"):
+            render_attack_slot(fx)
         with st.expander(f"들어온 돈 나누기 · 자금 규칙 {core.FUNDING_RULES['version']}", expanded=False, icon=":material/call_split:"):
             q_now, r_now = float(prog["지금(원)"].iloc[1]), float(prog["지금(원)"].iloc[2])
             c = st.columns([2, 3])
@@ -2228,6 +2230,53 @@ def page_briefing() -> None:
 # ==========================================================================
 # 페이지: 원칙 · 위험 관리
 # ==========================================================================
+def render_attack_slot(fx: float) -> None:
+    """자금 규칙 12번 공격 칸: TQQQ 주봉 v2 신호 · 이번 주 할 일 · 모은 돈 기록."""
+    A = core.ATTACK_SLOT
+    state = load_rule_state(backend())
+    rules = {int(state["version"]): state["rules"], **{int(v): r for v, r in state.get("challengers", [])}}
+    rule = rules.get(A["rule_version"])
+    if rule is None:
+        st.caption(f"규칙 v{A['rule_version']}을 찾지 못했어요.")
+        return
+    raw = load_signal_history(A["ticker"], A["partner"])
+    if raw is None:
+        st.caption(f"{A['ticker']} 데이터를 불러오지 못했어요. 잠시 뒤 다시 열어 주세요.")
+        return
+    sig = core.action_signals(core.complete_weeks(raw, us_asof()), rule)
+    if len(sig) < 2:
+        st.caption("신호를 계산할 데이터가 부족해요.")
+        return
+    last, prev = sig.iloc[-1], sig.iloc[-2]
+    rec = load_settings("attack_slot", backend())
+    cash, shares, dep = float(rec.get("cash_usd", 0) or 0), float(rec.get("shares", 0) or 0), float(rec.get("deposited_krw", 0) or 0)
+    px = float(last["close"])
+    todo = core.attack_slot_action(last["state"], prev["state"], cash, shares)
+    acts = sig[sig["action"] != ""].tail(1)
+    c = st.columns(3)
+    c[0].metric(f"{A['ticker']} 주봉 v2", "켜짐" if last["state"] == "매수" else "꺼짐",
+                f"{sig.index[-1]:%m/%d} 마감 기준", delta_color="off", delta_arrow="off", border=True)
+    c[1].metric("마지막 신호", f"{acts.iloc[0]['action']} {acts.index[0]:%Y-%m-%d}" if not acts.empty else "—",
+                border=True)
+    val = (cash + shares * px) * fx
+    c[2].metric("공격 칸 평가액", f"{val:,.0f}원", (f"넣은 돈 {dep:,.0f}원 · {(val / dep - 1) * 100:+.1f}%" if dep else "기록 없음"),
+                delta_color="off", delta_arrow="off", border=True)
+    (st.success if "매수 신호" in todo else st.warning if ("매도" in todo or "남아" in todo) else st.info)(f"이번 주 할 일: {todo}")
+    with st.form("attack_slot_form"):
+        f = st.columns(3)
+        n_dep = f[0].number_input("지금까지 넣은 돈(원)", 0, 1_000_000_000, int(dep), 10_000)
+        n_cash = f[1].number_input("모아 둔 현금(달러)", 0.0, 10_000_000.0, cash, 10.0)
+        n_sh = f[2].number_input(f"{A['ticker']} 보유 주수", 0.0, 1_000_000.0, shares, 1.0)
+        if st.form_submit_button("기록 저장") and backend() == "supabase":
+            save_settings("attack_slot", {"cash_usd": n_cash, "shares": n_sh, "deposited_krw": n_dep,
+                                          "updated": f"{pd.Timestamp.now(tz='Asia/Seoul'):%Y-%m-%d %H:%M}"})
+            st.rerun()
+    lo, hi = A["monthly_krw"]
+    st.caption(f"자금 규칙 12번 · {A['since']}부터. 매달 {lo // 10_000}~{hi // 10_000}만 원, 세트 돈은 옮기지 않고 손실도 세트로 메우지 않아요. "
+               f"신호는 금요일 미국장 마감 주봉 기준, 주문은 다음 거래일 종가(LOC). 지금 {A['ticker']} {fmt_usd(px)}. "
+               "근거: 판정 장부 dca_compare (2010~ 5년 적립 중간 2.78배·손실 확률 0.7%, v2는 2010년 이후만 검증).")
+
+
 def render_funding_rules() -> None:
     """자금 규칙 v1: 돈을 어디에 둘지 (매매 규칙과 따로)."""
     F = core.FUNDING_RULES

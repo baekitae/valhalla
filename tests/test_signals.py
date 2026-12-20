@@ -1119,3 +1119,12 @@ def test_ptp_sell_tax_lowers_result():
     b = core.sim_plan(lev, base, "H", on, inf_sell_tax=0.10, res_sell_tax=0.10)
     assert b["final"] < a["final"]
     assert "UGL" in core.PTP_TICKERS and "SOXL" not in core.PTP_TICKERS
+
+
+def test_attack_slot_action():
+    f = core.attack_slot_action
+    assert "모은 현금 전부" in f("매수", "매도", 100.0, 0.0)
+    assert "바로" in f("매수", "매수", 0.0, 5.0)
+    assert "전부 팔고" in f("매도", "매수", 0.0, 5.0)
+    assert "모으기" in f("매도", "매도", 50.0, 0.0)
+    assert core.FUNDING_RULES["version"] == "자금 v1.2" and len(core.FUNDING_RULES["rules"]) == 12

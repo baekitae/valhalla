@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 # 앱(valhalla.py)이 이 값과 다르면 모듈을 다시 불러옵니다. 계산 모듈을 바꿀 때마다 올려 주세요.
-CORE_VERSION = "2026.12.06-1"
+CORE_VERSION = "2026.12.20-1"
 
 # ==========================================================================
 # 1. 테이블 스키마 & 정규화
@@ -5706,7 +5706,7 @@ def ruleset_fingerprint(R: dict | None = None) -> str:
 
 
 FUNDING_RULES = {
-    "version": "자금 v1.1", "effective": "2026-12-13",
+    "version": "자금 v1.2", "effective": "2026-12-20",
     "note": "매매 규칙(언제 사고팔지)과 따로 · 돈을 어디에 둘지만 정해요. v2027.2의 '이익은 QQQ로'·'QQQ 1,000만 24개월 분할'은 이 규칙으로 대신해요 "
             "(지금 굴릴 원금 1,000만이 없어서 QQQ는 이익금으로 채움).",
     "rules": [
@@ -5723,8 +5723,28 @@ FUNDING_RULES = {
         "모으는 돈도 대기금과 같은 신호로 굴림(켜지면 20분할 SOXL, 꺼지면 팔고 달러 RP) · 1,000만 차고 현금 상태이고 1세트 30회차쯤이면 2세트 시작",
         "이익만큼 옛 SOXL 줄이기: 매달 말, 그 달 무한매수 이익만큼 손실이 나는 옛 SOXL(평단 높은 계좌)을 팔고 다시 사지 않음 → 세금 0에 가깝게 "
         "옛 비중을 줄임. 판 돈은 바깥 돈처럼 다룸(1세트 대기금 → 다 차면 2세트 무한매수). 12월 손실 확정은 올해 손익이 0(공제 250만 감안)이 되는 만큼만",
+        "공격 칸 (세트 밖, 새 돈): 매달 10~20만 원 적립 · TQQQ · 규칙 v2 주봉 신호. 꺼짐이면 달러 RP에 모음, 켜지면 모은 돈 전부 한 번에 TQQQ, "
+        "켜진 동안은 넣는 대로 바로 매수, 꺼지면 전부 팔고 현금(신호 다음 거래일 종가·LOC). 세트 돈을 옮기지 않고 손실도 세트로 메우지 않음",
     ],
 }
+
+
+ATTACK_SLOT = {"ticker": "TQQQ", "partner": "QQQ", "rule_version": 2, "monthly_krw": (100_000, 200_000),
+               "since": "2026-12-20"}
+
+
+def attack_slot_action(state: str, prev_state: str, cash_usd: float, shares: float) -> str:
+    """공격 칸 이번 주 할 일. state = 주봉 v2 상태('매수'/'매도'/''), prev_state = 지난주 상태."""
+    on = state == "매수"
+    if on and prev_state != "매수":
+        return "매수 신호 · 다음 거래일 종가(LOC)로 모은 현금 전부 TQQQ" if cash_usd > 0 else "매수 신호 · 이제부터 넣는 돈은 바로 TQQQ"
+    if on:
+        return "켜짐 유지 · 이번 달 넣는 돈은 바로 TQQQ"
+    if prev_state == "매수" and shares > 0:
+        return "매도 신호 · 다음 거래일 종가(LOC)로 TQQQ 전부 팔고 달러 RP"
+    if shares > 0:
+        return "꺼짐인데 TQQQ가 남아 있어요 · 다음 거래일에 전부 팔고 달러 RP"
+    return "꺼짐 · 넣는 돈은 달러 RP에 모으기"
 
 
 def funding_split(amount_krw: float, qqq_krw: float, reserve_krw: float, h: dict | None = None,
