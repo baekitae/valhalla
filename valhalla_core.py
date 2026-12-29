@@ -275,6 +275,17 @@ def parse_kiwoom_csv(file_bytes: bytes, filename: str, account_override: str | N
 
     rows = raw.iloc[start:].reset_index(drop=True)
     trades = []
+    # 2row: 머리글 이름으로 열 위치를 찾음 (키움이 열 순서를 바꿔도 읽히게). 못 찾으면 예전 위치.
+    col = {"ticker": 2, "qty": 6, "side": 3, "price": 6}
+    if format_type == "2row":
+        h1 = [str(x).strip() for x in raw.iloc[start - 2]]
+        h2 = [str(x).strip() for x in raw.iloc[start - 1]]
+        for key, names, row in (("ticker", ("종목번호", "종목코드"), h1), ("qty", ("체결수량",), h1),
+                                ("side", ("매도수", "매매구분"), h2), ("price", ("체결단가",), h2)):
+            for n in names:
+                if n in row:
+                    col[key] = row.index(n)
+                    break
 
     def _blank(value) -> bool:
         return str(value).strip() in ("", "nan")
@@ -286,8 +297,8 @@ def parse_kiwoom_csv(file_bytes: bytes, filename: str, account_override: str | N
             continue
         try:
             if format_type == "2row":
-                date, time_raw, ticker, side = r1[0], r2[0], r1[2], _side(r2[3])
-                qty, price = _num(r1[6]), _num(r2[6])
+                date, time_raw, ticker, side = r1[0], r2[0], r1[col["ticker"]], _side(r2[col["side"]])
+                qty, price = _num(r1[col["qty"]]), _num(r2[col["price"]])
             else:
                 if str(r1[1]).strip() != "매매":
                     stats["skipped"] += 1
